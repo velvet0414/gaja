@@ -9846,7 +9846,7 @@ def ai_commander_worker(target_pc):
                             if find_any_captcha_img(th=0.75):
                                 next_round = state.get("captcha_test_round", 1) + 1
                                 state["captcha_test_round"] = next_round
-                                if next_round <= 12:
+                                if next_round <= 30:
                                     dprint(key, f"🔄 [연속 캡차 {next_round}회차 감지] 2.0초 후 화면을 찍어 words 매칭 및 CapSolver 판독을 반복합니다!")
                                     state["captcha_scroll_cnt"] = 0
                                     state["captcha_need_new"] = False
@@ -9861,7 +9861,7 @@ def ai_commander_worker(target_pc):
                                     state["certi_web_last_fsm"] = None
                                     state["certi_last_box"] = None
                                     if prev_c_cap == "VPN":
-                                        dprint(key, "⚠️ [캡차 12회 연속 초과] 창을 닫고 모바일/VPN IP를 교체하여 다시 시도합니다.")
+                                        dprint(key, "⚠️ [캡차 30회 연속 초과] 창을 닫고 모바일/VPN IP를 교체하여 다시 시도합니다.")
                                         state["target_fsm"] = "CERTI_REQ_VPN_ROTATE"
                                     else:
                                         next_c_cap = get_next_central_in_order(prev_c_cap)
@@ -9871,7 +9871,7 @@ def ai_commander_worker(target_pc):
                                         else:
                                             state["certi_use_sub"] = True
                                             CURRENT_PROXY_TARGET_NUM[key] = next_c_cap
-                                        dprint(key, f"⚠️ [캡차 12회 연속 초과] [{prev_c_cap}번 ➔ {next_c_cap}번 중앙컴] IP로 교체 후 다시 시도합니다.")
+                                        dprint(key, f"⚠️ [캡차 30회 연속 초과] [{prev_c_cap}번 ➔ {next_c_cap}번 중앙컴] IP로 교체 후 다시 시도합니다.")
                                         state["certi_ip_lock_log_time"] = 0.0
                                         state["target_fsm"] = "CERTI_WAIT_IP_LOCK"
                                     state["cooldown"] = curr_time + 1.2
