@@ -447,6 +447,8 @@ def analyze_captcha_with_gemini(img_bgr, banner_bottom_y=272):
         # 2️⃣ 3x3 / 4x4 판별 후 CapSolver 표준 해상도(3x3 -> 300x300, 4x4 -> 450x450)로 리사이즈!
         grid_crop = img_bgr[gy1:gy2, gx1:gx2]
         grid_size = _detect_grid_size_opencv(grid_crop, banner_bgr=search_roi)
+        globals()["_LAST_CAPTCHA_GRID_SIZE"] = grid_size
+        globals()["_LAST_CAPTCHA_GRID_RECT"] = (gx1, gy1, gx2, gy2)
         target_res = 450 if grid_size == 4 else 300
         grid_for_api = cv2.resize(grid_crop, (target_res, target_res), interpolation=cv2.INTER_CUBIC)
 
@@ -8571,6 +8573,52 @@ def ai_commander_worker(target_pc):
                             return pos
                     return None
 
+                # 🚫 구글 리캡차 임시 차단('나중에 다시 시도해 주세요' -> qq/certi/cap_block.png) 감지 시 즉시 다음 IP 교체
+                def check_and_handle_captcha_block():
+                    pos_blk = find_certi_img("cap_block.png", th=0.80, roi_rect=(240, 90, 550, 290))
+                    if not pos_blk:
+                        return False
+                    release_central_ip_lock_async(key)
+                    pico_queues[key].put({"action": "CLOSE_TAB"})
+                    my_num_b = get_my_central_num()
+                    prev_c_b = str(state.get("certi_curr_central") or my_num_b).strip()
+                    state["certi_web_used_central"] = None
+                    state["certi_web_last_fsm"] = None
+                    state["certi_last_box"] = None
+                    state["captcha_is_fade_recheck"] = False
+                    state["captcha_fade_sub_round"] = 0
+
+                    if prev_c_b == "VPN":
+                        dprint(key, "🚫 [구글 캡차 차단 감지] '나중에 다시 시도해 주세요' 포착! 모바일/VPN IP를 즉시 교체합니다.")
+                        state["target_fsm"] = "CERTI_REQ_VPN_ROTATE"
+                    else:
+                        failed_set_b = state.setdefault("certi_failed_centrals", set())
+                        failed_set_b.add(prev_c_b)
+                        alive_set_b = ({c_n for c_n, _ in ALIVE_OTHER_PROXIES} | {my_num_b}) if _PROXY_HEALTH_CHECKED else set(CENTRAL_ORDER)
+                        if alive_set_b.issubset(failed_set_b):
+                            dprint(key, "🚫 [모든 중앙컴 캡차 차단 ➔ 모바일/VPN 진입] 향후 6시간 동안 모바일/VPN 회선으로 인증합니다!")
+                            state["certi_curr_central"] = "VPN"
+                            state["certi_vpn_enter_time"] = curr_time
+                            state["certi_use_sub"] = True
+                            CURRENT_PROXY_TARGET_NUM[key] = "VPN"
+                        else:
+                            next_c_b = None
+                            curr_idx_b = CENTRAL_ORDER.index(prev_c_b) if prev_c_b in CENTRAL_ORDER else 0
+                            for step_b in range(1, len(CENTRAL_ORDER) + 1):
+                                cand_c_b = CENTRAL_ORDER[(curr_idx_b + step_b) % len(CENTRAL_ORDER)]
+                                if cand_c_b in alive_set_b and cand_c_b not in failed_set_b:
+                                    next_c_b = cand_c_b
+                                    break
+                            next_c_b = next_c_b or get_next_central_in_order(prev_c_b)
+                            state["certi_curr_central"] = next_c_b
+                            state["certi_use_sub"] = (next_c_b != my_num_b)
+                            CURRENT_PROXY_TARGET_NUM[key] = next_c_b
+                            dprint(key, f"🚫 [구글 캡차 차단 감지] [{prev_c_b}번 ➔ {next_c_b}번 중앙컴] 크롬을 닫고 다음 IP로 즉시 교체합니다!")
+                        state["certi_ip_lock_log_time"] = 0.0
+                        state["target_fsm"] = "CERTI_WAIT_IP_LOCK"
+                    state["cooldown"] = curr_time + 1.2
+                    return True
+
                 # 🔎 qq/certi/recerti/ 폴더 내 re1.png ~ re10.png (재인증/오류 이미지) 통합 스캔 헬퍼 함수
                 def find_any_recerti_img(th=0.82):
                     recerti_dir = "qq/certi/recerti"
@@ -8870,6 +8918,13 @@ def ai_commander_worker(target_pc):
                                     state["certi_post13_cursor_moved"] = False
 
                 if curr_time >= state.get("cooldown", 0) and (not is_hw_working or current_fsm == "CERTI_MOVE_VERIFY"):
+
+                    # 🚫 웹/캡차 진행 중 구글 차단 배너(cap_block.png) 최우선 감시
+                    if current_fsm in {
+                        "CERTI_STEP_5_FIND", "CERTI_STEP_7_FIND", "CERTI_STEP_8_BRANCH",
+                        "CERTI_CAPTCHA_SOLVE", "CERTI_CAPTCHA_WAIT_FADE", "CERTI_CAPTCHA_AFTER_CONFIRM"
+                    } and check_and_handle_captcha_block():
+                        continue
 
                     # 🔍 0-A단계: 수동 모드([`]) 종료 직후 현재 화면을 분석하여 알맞은 단계로 자동 점프!
                     if current_fsm == "CERTI_AUTO_RESUME_SCAN":
@@ -9674,17 +9729,41 @@ def ai_commander_worker(target_pc):
                             except Exception:
                                 banner_bottom_y = 272
 
-                            dprint(key, f"🤖 [캡차 {round_num}회차 판독] 2초 로딩 대기 완료! 배너 하단(Y:{banner_bottom_y}) 기준으로 words 매칭 및 CapSolver 판독을 시작합니다...")
+                            if state.get("captcha_fade_sub_round", 0) == 0:
+                                state["captcha_is_fade_recheck"] = False
+
+                            dprint(key, f"🤖 [캡차 {round_num}회차 판독] 배너 하단(Y:{banner_bottom_y}) 기준으로 words 매칭 및 CapSolver 판독을 시작합니다...")
                             click_targets = analyze_captcha_with_gemini(img_bgr, banner_bottom_y=banner_bottom_y)
 
                             if click_targets:
                                 dprint(key, f"🎯 [캡차 {round_num}회차 타격] 총 {len(click_targets)}개의 답안 타일을 순차 클릭합니다!")
+                                g_rect_s = globals().get("_LAST_CAPTCHA_GRID_RECT")
+                                g_size_s = globals().get("_LAST_CAPTCHA_GRID_SIZE", 3)
+                                if g_rect_s:
+                                    gx1_s, gy1_s, gx2_s, gy2_s = g_rect_s
+                                    state["captcha_pre_click_grid"] = img_bgr[gy1_s:gy2_s, gx1_s:gx2_s].copy()
+                                    state["captcha_grid_rect"] = g_rect_s
+                                else:
+                                    state["captcha_pre_click_grid"] = None
+                                    state["captcha_grid_rect"] = None
+                                state["captcha_grid_size"] = g_size_s
+                                state["captcha_clicked_tiles"] = []
                                 state["captcha_need_new"] = False
                                 state["captcha_target_queue"] = list(click_targets)
                                 state["captcha_scroll_cnt"] = 0
                                 state["target_fsm"] = "CERTI_CAPTCHA_CLICK_NEXT"
                                 state["cooldown"] = curr_time + 0.05
+                            elif state.get("captcha_is_fade_recheck", False) and globals().get("_LAST_CAPTCHA_WORD_MATCHED", False):
+                                dprint(key, "✅ [동적 타일 모두 제거 확인] 새로 바뀐 타일에 추가 정답이 0개입니다! 스크롤을 내려 확인(confirm)을 클릭합니다.")
+                                state["captcha_is_fade_recheck"] = False
+                                state["captcha_fade_sub_round"] = 0
+                                state["captcha_need_new"] = False
+                                state["captcha_scroll_cnt"] = 0
+                                state["target_fsm"] = "CERTI_CAPTCHA_SCROLL"
+                                state["cooldown"] = curr_time + g_val(0.25, 0.40)
                             else:
+                                state["captcha_is_fade_recheck"] = False
+                                state["captcha_fade_sub_round"] = 0
                                 dprint(key, f"🔄 [캡차 {round_num}회차 - 미등록 제시어 또는 타일 없음] 캡차 중앙으로 커서를 옮긴 뒤 스크롤을 내려 new(새로고침)/skip을 누릅니다.")
                                 state["captcha_need_new"] = True
                                 tx, ty = 397 + int(round(g_val(-10, 10))), 380 + int(round(g_val(-10, 10)))
@@ -9712,6 +9791,16 @@ def ai_commander_worker(target_pc):
                                 tx, ty = t_queue.pop(0)
                                 state["captcha_target_queue"] = t_queue
                                 rem_cnt = len(t_queue)
+
+                                g_rect_c = state.get("captcha_grid_rect")
+                                g_size_c = state.get("captcha_grid_size", 3)
+                                if g_rect_c and g_size_c > 0:
+                                    gx1_c, gy1_c, gx2_c, gy2_c = g_rect_c
+                                    if gx2_c > gx1_c and gy2_c > gy1_c:
+                                        c_idx = max(0, min(g_size_c - 1, int((tx - gx1_c) / ((gx2_c - gx1_c) / float(g_size_c)))))
+                                        r_idx = max(0, min(g_size_c - 1, int((ty - gy1_c) / ((gy2_c - gy1_c) / float(g_size_c)))))
+                                        state.setdefault("captcha_clicked_tiles", []).append((r_idx, c_idx))
+
                                 safe_tx = int(max(10, min(w - 10, tx + int(round(g_val(-2, 2))))))
                                 safe_ty = int(max(10, min(h - 10, ty + int(round(g_val(-2, 2))))))
                                 start_certi_move_and_action(
@@ -9723,10 +9812,76 @@ def ai_commander_worker(target_pc):
                                     desc=f"캡차 타일 정밀클릭({safe_tx},{safe_ty} / 남은타일:{rem_cnt}개)"
                                 )
                             else:
-                                dprint(key, "✅ [캡차 타일 클릭 완료] 모든 정답 타일 클릭을 마쳤습니다! 스크롤 다운 단계로 이동합니다.")
+                                g_size_chk = state.get("captcha_grid_size", 3)
+                                clicked_t = state.get("captcha_clicked_tiles", [])
+                                fade_sub = state.get("captcha_fade_sub_round", 0)
+                                if g_size_chk == 3 and clicked_t and state.get("captcha_pre_click_grid") is not None and fade_sub < 5:
+                                    cur_x_f, cur_y_f = state.get("cursor_pos", [400, 300])
+                                    park_tx = int(round(g_val(565, 615)))
+                                    park_ty = int(round(g_val(260, 330)))
+                                    dist_f = math.hypot(park_tx - cur_x_f, park_ty - cur_y_f)
+                                    dur_f = apply_human_variance(0.08 + 0.03 * math.log2((dist_f / 20.0) + 1.0)) if dist_f > 10 else 0.0
+                                    if dist_f > 10:
+                                        pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": generate_human_deltas(park_tx - cur_x_f, park_ty - cur_y_f, duration=dur_f, behavior="CERTI", key=key)})
+                                        state["cursor_pos"] = [park_tx, park_ty]
+                                    wait_fade_s = g_val(3.8, 4.2)
+                                    dprint(key, f"⏳ [동적 타일 확인] 3x3 클릭 완료! 커서를 옆으로 치우고 {wait_fade_s:.1f}초 뒤 새 그림 교체 여부를 검사합니다.")
+                                    state["target_fsm"] = "CERTI_CAPTCHA_WAIT_FADE"
+                                    state["cooldown"] = curr_time + dur_f + wait_fade_s
+                                else:
+                                    dprint(key, "✅ [캡차 타일 클릭 완료] 모든 정답 타일 클릭을 마쳤습니다! 스크롤 다운 단계로 이동합니다.")
+                                    state["captcha_is_fade_recheck"] = False
+                                    state["captcha_fade_sub_round"] = 0
+                                    state["captcha_scroll_cnt"] = 0
+                                    state["target_fsm"] = "CERTI_CAPTCHA_SCROLL"
+                                    state["cooldown"] = curr_time + g_val(0.35, 0.50)
+                        else:
+                            state["cooldown"] = curr_time + 0.05
+
+                    # 🔎 3x3 동적 페이드 타일(클릭 후 새 그림 교체) 여부 판별
+                    elif current_fsm == "CERTI_CAPTCHA_WAIT_FADE":
+                        is_hw_busy = state.get("hw_busy", False) or not pico_queues[key].empty()
+                        if not is_hw_busy:
+                            pre_grid = state.get("captcha_pre_click_grid")
+                            g_rect = state.get("captcha_grid_rect")
+                            clicked_tiles = state.get("captcha_clicked_tiles", [])
+                            faded_cnt = 0
+
+                            if pre_grid is not None and g_rect is not None and clicked_tiles:
+                                gx1_f, gy1_f, gx2_f, gy2_f = g_rect
+                                curr_grid = img_bgr[gy1_f:gy2_f, gx1_f:gx2_f]
+                                if curr_grid.shape == pre_grid.shape and curr_grid.size > 0:
+                                    gh_f, gw_f = curr_grid.shape[:2]
+                                    cw_f, ch_f = gw_f / 3.0, gh_f / 3.0
+                                    pre_gray_f = cv2.cvtColor(pre_grid, cv2.COLOR_BGR2GRAY)
+                                    curr_gray_f = cv2.cvtColor(curr_grid, cv2.COLOR_BGR2GRAY)
+
+                                    for (r_0, c_0) in set(clicked_tiles):
+                                        if _is_tile_already_checked(curr_grid, r_0, c_0, 3):
+                                            continue
+                                        cx1 = int(c_0 * cw_f + cw_f * 0.20)
+                                        cy1 = int(r_0 * ch_f + ch_f * 0.20)
+                                        cx2 = int(min(gw_f, (c_0 + 1) * cw_f - cw_f * 0.20))
+                                        cy2 = int(min(gh_f, (r_0 + 1) * ch_f - ch_f * 0.20))
+                                        if cx2 > cx1 and cy2 > cy1:
+                                            diff_mean = float(np.mean(cv2.absdiff(pre_gray_f[cy1:cy2, cx1:cx2], curr_gray_f[cy1:cy2, cx1:cx2])))
+                                            if diff_mean >= 14.0:
+                                                faded_cnt += 1
+
+                            if faded_cnt > 0:
+                                next_sub = state.get("captcha_fade_sub_round", 0) + 1
+                                state["captcha_fade_sub_round"] = next_sub
+                                state["captcha_is_fade_recheck"] = True
+                                dprint(key, f"🔄 [동적 타일 감지] 클릭한 타일 중 {faded_cnt}칸이 새 그림으로 교체됨! 확인을 누르지 않고 재판독합니다. ({next_sub}/5)")
+                                state["target_fsm"] = "CERTI_CAPTCHA_SOLVE"
+                                state["cooldown"] = curr_time + g_val(0.25, 0.40)
+                            else:
+                                dprint(key, "✅ [정적 타일 확인] 그림 교체 없음 ➔ 스크롤 다운 후 확인(confirm) 버튼을 클릭합니다.")
+                                state["captcha_is_fade_recheck"] = False
+                                state["captcha_fade_sub_round"] = 0
                                 state["captcha_scroll_cnt"] = 0
                                 state["target_fsm"] = "CERTI_CAPTCHA_SCROLL"
-                                state["cooldown"] = curr_time + g_val(0.35, 0.50)
+                                state["cooldown"] = curr_time + g_val(0.15, 0.25)
                         else:
                             state["cooldown"] = curr_time + 0.05
 
