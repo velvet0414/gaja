@@ -375,25 +375,115 @@ def _detect_grid_size_opencv(grid_bgr, banner_bgr=None):
         return 3
 
 def _is_tile_already_checked(grid_bgr, row_0based, col_0based, grid_size):
+    """좌측 상단 파란 체크 원 + 흰 체크 획 + 선택 시 타일 축소로 생기는 4면 흰 테두리 이중 판별"""
     try:
         gh, gw = grid_bgr.shape[:2]
         cw, ch = gw / float(grid_size), gh / float(grid_size)
-        x1 = int(col_0based * cw)
-        y1 = int(row_0based * ch)
-        x2 = int(min(gw, x1 + cw * 0.45))
-        y2 = int(min(gh, y1 + ch * 0.45))
-        roi = grid_bgr[y1:y2, x1:x2]
-        if roi.size == 0:
+        cx1 = int(col_0based * cw)
+        cy1 = int(row_0based * ch)
+        cx2 = int(min(gw, (col_0based + 1) * cw))
+        cy2 = int(min(gh, (row_0based + 1) * ch))
+        cell = grid_bgr[cy1:cy2, cx1:cx2]
+        if cell.size == 0 or cell.shape[0] < 20 or cell.shape[1] < 20:
             return False
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mask_blue = cv2.inRange(hsv, np.array([100, 150, 150]), np.array([125, 255, 255]))
-        return cv2.countNonZero(mask_blue) >= 28
+
+        ch_i, cw_i = cell.shape[:2]
+        corner = cell[0:int(ch_i * 0.45), 0:int(cw_i * 0.45)]
+        if corner.size == 0:
+            return False
+
+        hsv_c = cv2.cvtColor(corner, cv2.COLOR_BGR2HSV)
+        mask_blue = cv2.inRange(hsv_c, np.array([100, 150, 150]), np.array([125, 255, 255]))
+        blue_cnt = cv2.countNonZero(mask_blue)
+        corner_area = corner.shape[0] * corner.shape[1]
+        if blue_cnt < 28 or blue_cnt > max(120, int(corner_area * 0.65)):
+            return False
+
+        mask_white_c = cv2.inRange(hsv_c, np.array([0, 0, 210]), np.array([180, 45, 255]))
+        if cv2.countNonZero(mask_white_c) < 10:
+            return False
+
+        # 타일 선택 시 안쪽으로 축소되며 생기는 4면 흰색 여백 띠 검사 (3면 이상 순백이면 확정)
+        t_in1, t_in2 = max(2, int(ch_i * 0.05)), max(4, int(ch_i * 0.09))
+        l_in1, l_in2 = max(2, int(cw_i * 0.05)), max(4, int(cw_i * 0.09))
+        b_in1, b_in2 = max(0, ch_i - t_in2), max(1, ch_i - t_in1)
+        r_in1, r_in2 = max(0, cw_i - l_in2), max(1, cw_i - l_in1)
+
+        strips = [
+            cell[t_in1:t_in2, int(cw_i * 0.32):int(cw_i * 0.88)],  # 상단 (체크 원 우측)
+            cell[int(ch_i * 0.32):int(ch_i * 0.88), l_in1:l_in2],  # 좌측 (체크 원 하단)
+            cell[b_in1:b_in2, int(cw_i * 0.15):int(cw_i * 0.85)],  # 하단
+            cell[int(ch_i * 0.15):int(ch_i * 0.85), r_in1:r_in2],  # 우측
+        ]
+
+        white_edges = 0
+        for st_patch in strips:
+            if st_patch.size == 0:
+                continue
+            is_w = (st_patch[:, :, 0] >= 220) & (st_patch[:, :, 1] >= 220) & (st_patch[:, :, 2] >= 220)
+            if float(np.mean(is_w)) >= 0.65:
+                white_edges += 1
+
+        return white_edges >= 3
     except Exception:
         return False
 
-def _save_captcha_debug_image(img_bgr, banner_rect, grid_rect, match_str, grid_size, valid_coords, status_text):
-    """qq/certi/debug_log/ 폴더에 판독 영역, 매칭 점수, 클릭 좌표를 그린 디버그 이미지를 저장합니다."""
+def _is_tile_blank_or_fading(grid_bgr, row_0based, col_0based, grid_size):
+    """3x3 동적 페이드 중 순백 빈칸 또는 하얗게 날아간 잔상(로딩 중) 타일 여부를 판별합니다."""
     try:
+        gh, gw = grid_bgr.shape[:2]
+        cw, ch = gw / float(grid_size), gh / float(grid_size)
+        ix1 = int(col_0based * cw + cw * 0.18)
+        iy1 = int(row_0based * ch + ch * 0.18)
+        ix2 = int(min(gw, (col_0based + 1) * cw - cw * 0.18))
+        iy2 = int(min(gh, (row_0based + 1) * ch - ch * 0.18))
+        if ix2 <= ix1 or iy2 <= iy1:
+            return False
+        inner_gray = cv2.cvtColor(grid_bgr[iy1:iy2, ix1:ix2], cv2.COLOR_BGR2GRAY)
+        mean_val = float(np.mean(inner_gray))
+        std_val = float(np.std(inner_gray))
+        white_ratio = float(np.mean(inner_gray >= 235))
+        return (
+            (mean_val >= 232.0 and std_val <= 18.0) or
+            (mean_val >= 220.0 and std_val <= 12.0) or
+            (white_ratio >= 0.85 and std_val <= 20.0)
+        )
+    except Exception:
+        return False
+
+_DBG_CLEANUP_LOCK = threading.Lock()
+
+def _cleanup_captcha_debug_dir(dbg_dir, max_files=100):
+    """백그라운드에서 오래된 디버그 이미지를 삭제하여 최신 max_files(100)장만 순환(FIFO) 유지합니다."""
+    if not _DBG_CLEANUP_LOCK.acquire(blocking=False):
+        return
+    try:
+        files = []
+        with os.scandir(dbg_dir) as entries:
+            for entry in entries:
+                if entry.is_file() and entry.name.lower().endswith((".png", ".jpg", ".jpeg")):
+                    try:
+                        files.append((entry.stat().st_mtime, entry.path))
+                    except OSError:
+                        continue
+        if len(files) > max_files:
+            files.sort(key=lambda x: x[0])
+            for _, old_path in files[:len(files) - max_files]:
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    finally:
+        _DBG_CLEANUP_LOCK.release()
+
+def _save_captcha_debug_image(img_bgr, banner_rect, grid_rect, match_str, grid_size, valid_coords, status_text):
+    """qq/certi/debug_log/ 폴더에 디버그 이미지를 저장하고 최신 100장만 순환(FIFO) 유지합니다."""
+    try:
+        dbg_dir = os.path.join("qq", "certi", "debug_log")
+        os.makedirs(dbg_dir, exist_ok=True)
+
         dbg = img_bgr.copy()
         bx1, by1, bx2, by2 = banner_rect
         gx1, gy1, gx2, gy2 = grid_rect
@@ -408,17 +498,23 @@ def _save_captcha_debug_image(img_bgr, banner_rect, grid_rect, match_str, grid_s
         cv2.putText(dbg, f"WORD: {match_str} | GRID: {grid_size}x{grid_size}", (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
         cv2.putText(dbg, f"STATUS: {status_text} | TARGETS: {valid_coords}", (12, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 255), 2)
 
-        now_str = time.strftime("%H%M%S") + f"_{int((time.time() % 1) * 100):02d}"
-        dbg_path = os.path.join("qq", "certi", "debug_log", f"cap_dbg_{now_str}.png")
+        now_str = time.strftime("%Y%m%d_%H%M%S") + f"_{int((time.time() % 1) * 100):02d}"
+        pc_tag = str(globals().get("TARGET_PC_KEY", "")).strip()
+        fname = f"cap_dbg_{now_str}_{pc_tag}.png" if pc_tag else f"cap_dbg_{now_str}.png"
+        dbg_path = os.path.join(dbg_dir, fname)
+
         ok_enc, enc_buf = cv2.imencode(".png", dbg)
         if ok_enc:
             with open(dbg_path, "wb") as f:
                 f.write(enc_buf.tobytes())
+
+        threading.Thread(target=_cleanup_captcha_debug_dir, args=(dbg_dir, 100), daemon=True).start()
     except Exception:
         pass
 
-def analyze_captcha_with_gemini(img_bgr, banner_bottom_y=272):
+def analyze_captcha_with_gemini(img_bgr, banner_bottom_y=272, is_fade_recheck=False):
     global _LAST_CAPTCHA_CALL_TIME
+    globals()["_LAST_CAPTCHA_VALID_TILES"] = []
 
     if not CAPSOLVER_API_KEY or "여기에" in CAPSOLVER_API_KEY:
         print("⚠️ [CapSolver 오류] API 키가 입력되지 않았습니다!")
@@ -450,11 +546,24 @@ def analyze_captcha_with_gemini(img_bgr, banner_bottom_y=272):
         globals()["_LAST_CAPTCHA_GRID_SIZE"] = grid_size
         globals()["_LAST_CAPTCHA_GRID_RECT"] = (gx1, gy1, gx2, gy2)
         target_res = 450 if grid_size == 4 else 300
-        grid_for_api = cv2.resize(grid_crop, (target_res, target_res), interpolation=cv2.INTER_CUBIC)
 
-        print(f"🔎 [로컬 제시어 매칭 성공] {match_info} ➔ 코드:{question_code} ({grid_size}x{grid_size} 격자, {target_res}x{target_res} 변환 전송)")
+        # 동적 재판독 시 서버 유사 이미지 캐시 히트를 방해하기 위한 미세 픽셀 변동 적용
+        if is_fade_recheck and grid_crop.shape[0] > 20 and grid_crop.shape[1] > 20:
+            crop_m = int(round(g_val(0, 2)))
+            src_for_api = grid_crop[crop_m:grid_crop.shape[0]-crop_m, crop_m:grid_crop.shape[1]-crop_m] if crop_m > 0 else grid_crop
+            grid_for_api = cv2.resize(src_for_api, (target_res, target_res), interpolation=cv2.INTER_CUBIC)
+            alpha_j = g_val(0.97, 1.03)
+            beta_j = g_val(-3.0, 3.0)
+            noise_j = np.random.normal(0.0, 2.0, grid_for_api.shape)
+            grid_for_api = np.clip(grid_for_api.astype(np.float32) * alpha_j + beta_j + noise_j, 0, 255).astype(np.uint8)
+            jpg_q = int(round(g_val(87, 93)))
+        else:
+            grid_for_api = cv2.resize(grid_crop, (target_res, target_res), interpolation=cv2.INTER_CUBIC)
+            jpg_q = 95
 
-        _, buffer = cv2.imencode('.jpg', grid_for_api, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        print(f"🔎 [로컬 제시어 매칭 성공] {match_info} ➔ 코드:{question_code} ({grid_size}x{grid_size} 격자, {target_res}x{target_res} 변환 전송{' / 재판독' if is_fade_recheck else ''})")
+
+        _, buffer = cv2.imencode('.jpg', grid_for_api, [int(cv2.IMWRITE_JPEG_QUALITY), jpg_q])
         img_base64 = base64.b64encode(buffer).decode('utf-8')
 
         payload = {
@@ -489,6 +598,8 @@ def analyze_captcha_with_gemini(img_bgr, banner_bottom_y=272):
         objects = solution.get("objects", [])
 
         valid_coords = []
+        valid_tiles = []
+        skipped_blank = 0
         seen = set()
         grid_w = gx2 - gx1
         grid_h = gy2 - gy1
@@ -509,13 +620,21 @@ def analyze_captcha_with_gemini(img_bgr, banner_bottom_y=272):
                 print(f"   ⏭️ [체크된 타일 패스] {r_0+1}행 {c_0+1}열은 이미 선택되어 있어 건너뜁니다.")
                 continue
 
+            if grid_size == 3 and _is_tile_blank_or_fading(grid_crop, r_0, c_0, grid_size):
+                skipped_blank += 1
+                print(f"   ⏭️ [흰칸/페이드 타일 차단] {r_0+1}행 {c_0+1}열(index:{idx_int})은 로딩/잔상 상태이므로 클릭에서 제외합니다.")
+                continue
+
             cx = int(round(gx1 + (c_0 + 0.5) * cell_w))
             cy = int(round(gy1 + (r_0 + 0.5) * cell_h))
 
             valid_coords.append((cx, cy))
+            valid_tiles.append((r_0, c_0))
             print(f"   📍 [CapSolver 타일 확정] {r_0+1}행 {c_0+1}열 (index:{idx_int}) ➔ 고정픽셀({cx}, {cy})")
 
-        status_label = f"OK(tiles:{objects})" if objects else f"EMPTY(sol:{solution})"
+        globals()["_LAST_CAPTCHA_VALID_TILES"] = list(valid_tiles)
+        skip_tag = f" / SKIP_BLANK:{skipped_blank}" if skipped_blank > 0 else ""
+        status_label = f"OK(tiles:{objects}{skip_tag})" if objects else f"EMPTY(sol:{solution})"
         _save_captcha_debug_image(img_bgr, (bx1, by1, bx2, by2), (gx1, gy1, gx2, gy2), match_info, grid_size, valid_coords, status_label)
         return valid_coords
 
@@ -9824,11 +9943,41 @@ def ai_commander_worker(target_pc):
 
                             if state.get("captcha_fade_sub_round", 0) == 0:
                                 state["captcha_is_fade_recheck"] = False
+                                state["captcha_last_tile_set"] = None
+                                state["captcha_same_set_streak"] = 0
+                                if round_num <= 1:
+                                    state["captcha_dup_confirm_used"] = False
 
+                            is_recheck_now = state.get("captcha_is_fade_recheck", False)
                             dprint(key, f"🤖 [캡차 {round_num}회차 판독] 배너 하단(Y:{banner_bottom_y}) 기준으로 words 매칭 및 CapSolver 판독을 시작합니다...")
-                            click_targets = analyze_captcha_with_gemini(img_bgr, banner_bottom_y=banner_bottom_y)
+                            click_targets = analyze_captcha_with_gemini(img_bgr, banner_bottom_y=banner_bottom_y, is_fade_recheck=is_recheck_now)
 
-                            if click_targets:
+                            curr_tile_set = frozenset(globals().get("_LAST_CAPTCHA_VALID_TILES", []))
+                            prev_tile_set = state.get("captcha_last_tile_set")
+                            is_dup_loop = False
+                            if is_recheck_now and click_targets and curr_tile_set and prev_tile_set and curr_tile_set == prev_tile_set:
+                                dup_streak = state.get("captcha_same_set_streak", 0) + 1
+                                state["captcha_same_set_streak"] = dup_streak
+                                if len(curr_tile_set) >= 2 or dup_streak >= 2:
+                                    is_dup_loop = True
+                            else:
+                                state["captcha_same_set_streak"] = 0
+
+                            if is_dup_loop:
+                                state["captcha_is_fade_recheck"] = False
+                                state["captcha_fade_sub_round"] = 0
+                                state["captcha_scroll_cnt"] = 0
+                                if not state.get("captcha_dup_confirm_used", False):
+                                    state["captcha_dup_confirm_used"] = True
+                                    state["captcha_need_new"] = False
+                                    dprint(key, f"🛡️ [동일 답안 반복 차단 ➔ 확인 시도] CapSolver가 직전과 같은 타일({sorted(curr_tile_set)})을 반복 반환! 재클릭 대신 확인(confirm)을 먼저 누릅니다.")
+                                else:
+                                    state["captcha_dup_confirm_used"] = False
+                                    state["captcha_need_new"] = True
+                                    dprint(key, f"🔄 [동일 답안 재발 ➔ 문제 새로고침] 확인 후에도 같은 타일({sorted(curr_tile_set)}) 반복 감지! new(새로고침)로 문제를 교체합니다.")
+                                state["target_fsm"] = "CERTI_CAPTCHA_SCROLL"
+                                state["cooldown"] = curr_time + g_val(0.25, 0.40)
+                            elif click_targets:
                                 dprint(key, f"🎯 [캡차 {round_num}회차 타격] 총 {len(click_targets)}개의 답안 타일을 순차 클릭합니다!")
                                 g_rect_s = globals().get("_LAST_CAPTCHA_GRID_RECT")
                                 g_size_s = globals().get("_LAST_CAPTCHA_GRID_SIZE", 3)
@@ -9840,13 +9989,14 @@ def ai_commander_worker(target_pc):
                                     state["captcha_pre_click_grid"] = None
                                     state["captcha_grid_rect"] = None
                                 state["captcha_grid_size"] = g_size_s
+                                state["captcha_last_tile_set"] = curr_tile_set
                                 state["captcha_clicked_tiles"] = []
                                 state["captcha_need_new"] = False
                                 state["captcha_target_queue"] = list(click_targets)
                                 state["captcha_scroll_cnt"] = 0
                                 state["target_fsm"] = "CERTI_CAPTCHA_CLICK_NEXT"
                                 state["cooldown"] = curr_time + 0.05
-                            elif state.get("captcha_is_fade_recheck", False) and globals().get("_LAST_CAPTCHA_WORD_MATCHED", False):
+                            elif is_recheck_now and globals().get("_LAST_CAPTCHA_WORD_MATCHED", False):
                                 dprint(key, "✅ [동적 타일 모두 제거 확인] 새로 바뀐 타일에 추가 정답이 0개입니다! 스크롤을 내려 확인(confirm)을 클릭합니다.")
                                 state["captcha_is_fade_recheck"] = False
                                 state["captcha_fade_sub_round"] = 0
@@ -9917,10 +10067,14 @@ def ai_commander_worker(target_pc):
                                     if dist_f > 10:
                                         pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": generate_human_deltas(park_tx - cur_x_f, park_ty - cur_y_f, duration=dur_f, behavior="CERTI", key=key)})
                                         state["cursor_pos"] = [park_tx, park_ty]
-                                    wait_fade_s = g_val(3.8, 4.2)
-                                    dprint(key, f"⏳ [동적 타일 확인] 3x3 클릭 완료! 커서를 옆으로 치우고 {wait_fade_s:.1f}초 뒤 새 그림 교체 여부를 검사합니다.")
+                                    init_wait_s = g_val(1.4, 1.6)
+                                    state["captcha_fade_wait_start"] = curr_time + dur_f
+                                    state["captcha_fade_prev_gray"] = None
+                                    state["captcha_fade_stable_streak"] = 0
+                                    state["captcha_fade_saw_dynamic"] = False
+                                    dprint(key, f"⏳ [동적 타일 실시간 감시] 3x3 클릭 완료! 커서를 치우고 {init_wait_s:.1f}초 뒤부터 정적/페이드 완전 안정화를 추적합니다.")
                                     state["target_fsm"] = "CERTI_CAPTCHA_WAIT_FADE"
-                                    state["cooldown"] = curr_time + dur_f + wait_fade_s
+                                    state["cooldown"] = curr_time + dur_f + init_wait_s
                                 else:
                                     dprint(key, "✅ [캡차 타일 클릭 완료] 모든 정답 타일 클릭을 마쳤습니다! 스크롤 다운 단계로 이동합니다.")
                                     state["captcha_is_fade_recheck"] = False
@@ -9931,50 +10085,116 @@ def ai_commander_worker(target_pc):
                         else:
                             state["cooldown"] = curr_time + 0.05
 
-                    # 🔎 3x3 동적 페이드 타일(클릭 후 새 그림 교체) 여부 판별
+                    # 🔎 3x3 동적 페이드 타일(흰색 로딩 탈출 + 프레임 완전 정지) 실시간 판별
                     elif current_fsm == "CERTI_CAPTCHA_WAIT_FADE":
                         is_hw_busy = state.get("hw_busy", False) or not pico_queues[key].empty()
                         if not is_hw_busy:
                             pre_grid = state.get("captcha_pre_click_grid")
                             g_rect = state.get("captcha_grid_rect")
-                            clicked_tiles = state.get("captcha_clicked_tiles", [])
-                            faded_cnt = 0
+                            unique_clicked = list(set(state.get("captcha_clicked_tiles", [])))
+                            elapsed_fade = curr_time - state.get("captcha_fade_wait_start", curr_time)
 
-                            if pre_grid is not None and g_rect is not None and clicked_tiles:
-                                gx1_f, gy1_f, gx2_f, gy2_f = g_rect
-                                curr_grid = img_bgr[gy1_f:gy2_f, gx1_f:gx2_f]
-                                if curr_grid.shape == pre_grid.shape and curr_grid.size > 0:
-                                    gh_f, gw_f = curr_grid.shape[:2]
-                                    cw_f, ch_f = gw_f / 3.0, gh_f / 3.0
-                                    pre_gray_f = cv2.cvtColor(pre_grid, cv2.COLOR_BGR2GRAY)
-                                    curr_gray_f = cv2.cvtColor(curr_grid, cv2.COLOR_BGR2GRAY)
-
-                                    for (r_0, c_0) in set(clicked_tiles):
-                                        if _is_tile_already_checked(curr_grid, r_0, c_0, 3):
-                                            continue
-                                        cx1 = int(c_0 * cw_f + cw_f * 0.20)
-                                        cy1 = int(r_0 * ch_f + ch_f * 0.20)
-                                        cx2 = int(min(gw_f, (c_0 + 1) * cw_f - cw_f * 0.20))
-                                        cy2 = int(min(gh_f, (r_0 + 1) * ch_f - ch_f * 0.20))
-                                        if cx2 > cx1 and cy2 > cy1:
-                                            diff_mean = float(np.mean(cv2.absdiff(pre_gray_f[cy1:cy2, cx1:cx2], curr_gray_f[cy1:cy2, cx1:cx2])))
-                                            if diff_mean >= 14.0:
-                                                faded_cnt += 1
-
-                            if faded_cnt > 0:
-                                next_sub = state.get("captcha_fade_sub_round", 0) + 1
-                                state["captcha_fade_sub_round"] = next_sub
-                                state["captcha_is_fade_recheck"] = True
-                                dprint(key, f"🔄 [동적 타일 감지] 클릭한 타일 중 {faded_cnt}칸이 새 그림으로 교체됨! 확인을 누르지 않고 재판독합니다. ({next_sub}/5)")
-                                state["target_fsm"] = "CERTI_CAPTCHA_SOLVE"
-                                state["cooldown"] = curr_time + g_val(0.25, 0.40)
-                            else:
-                                dprint(key, "✅ [정적 타일 확인] 그림 교체 없음 ➔ 스크롤 다운 후 확인(confirm) 버튼을 클릭합니다.")
+                            if pre_grid is None or g_rect is None or not unique_clicked:
                                 state["captcha_is_fade_recheck"] = False
                                 state["captcha_fade_sub_round"] = 0
                                 state["captcha_scroll_cnt"] = 0
                                 state["target_fsm"] = "CERTI_CAPTCHA_SCROLL"
                                 state["cooldown"] = curr_time + g_val(0.15, 0.25)
+                                continue
+
+                            gx1_f, gy1_f, gx2_f, gy2_f = g_rect
+                            curr_grid = img_bgr[gy1_f:gy2_f, gx1_f:gx2_f]
+                            if curr_grid.shape != pre_grid.shape or curr_grid.size == 0:
+                                state["captcha_is_fade_recheck"] = False
+                                state["captcha_fade_sub_round"] = 0
+                                state["captcha_scroll_cnt"] = 0
+                                state["target_fsm"] = "CERTI_CAPTCHA_SCROLL"
+                                state["cooldown"] = curr_time + g_val(0.15, 0.25)
+                                continue
+
+                            gh_f, gw_f = curr_grid.shape[:2]
+                            cw_f, ch_f = gw_f / 3.0, gh_f / 3.0
+                            pre_gray_f = cv2.cvtColor(pre_grid, cv2.COLOR_BGR2GRAY)
+                            curr_gray_f = cv2.cvtColor(curr_grid, cv2.COLOR_BGR2GRAY)
+                            prev_step_gray = state.get("captcha_fade_prev_gray")
+
+                            unchecked_tiles = [
+                                (r_0, c_0) for (r_0, c_0) in unique_clicked
+                                if not _is_tile_already_checked(curr_grid, r_0, c_0, 3)
+                            ]
+
+                            # 1) 클릭한 타일이 전부 파란 체크(정적 캡챠)로 남아 있으면 즉시 확인(confirm)으로 탈출!
+                            if not unchecked_tiles:
+                                dprint(key, f"✅ [정적 타일 즉시 확인 ({elapsed_fade:.1f}초)] 체크 유지 확인 ➔ 스크롤 다운 후 확인(confirm)을 클릭합니다.")
+                                state["captcha_is_fade_recheck"] = False
+                                state["captcha_fade_sub_round"] = 0
+                                state["captcha_scroll_cnt"] = 0
+                                state["target_fsm"] = "CERTI_CAPTCHA_SCROLL"
+                                state["cooldown"] = curr_time + g_val(0.15, 0.25)
+                                continue
+
+                            changed_from_pre = 0
+                            blank_cnt = 0
+                            max_step_diff = 0.0
+
+                            for (r_0, c_0) in unchecked_tiles:
+                                cx1 = int(c_0 * cw_f + cw_f * 0.18)
+                                cy1 = int(r_0 * ch_f + ch_f * 0.18)
+                                cx2 = int(min(gw_f, (c_0 + 1) * cw_f - cw_f * 0.18))
+                                cy2 = int(min(gh_f, (r_0 + 1) * ch_f - ch_f * 0.18))
+                                if cx2 <= cx1 or cy2 <= cy1:
+                                    continue
+
+                                diff_pre = float(np.mean(cv2.absdiff(pre_gray_f[cy1:cy2, cx1:cx2], curr_gray_f[cy1:cy2, cx1:cx2])))
+                                if diff_pre >= 14.0:
+                                    changed_from_pre += 1
+
+                                if _is_tile_blank_or_fading(curr_grid, r_0, c_0, 3):
+                                    blank_cnt += 1
+
+                                if prev_step_gray is not None and prev_step_gray.shape == curr_gray_f.shape:
+                                    step_diff = float(np.mean(cv2.absdiff(prev_step_gray[cy1:cy2, cx1:cx2], curr_gray_f[cy1:cy2, cx1:cx2])))
+                                    if step_diff > max_step_diff:
+                                        max_step_diff = step_diff
+
+                            if changed_from_pre > 0 or blank_cnt > 0:
+                                state["captcha_fade_saw_dynamic"] = True
+
+                            saw_dynamic = state.get("captcha_fade_saw_dynamic", False)
+
+                            # 2) 동적 타일이 흰색 로딩을 벗어나고 0.8초간(2회 연속) 완전히 정지했을 때만 재판독 진행!
+                            if saw_dynamic:
+                                if prev_step_gray is not None and blank_cnt == 0 and max_step_diff < 1.8:
+                                    streak_s = state.get("captcha_fade_stable_streak", 0) + 1
+                                    state["captcha_fade_stable_streak"] = streak_s
+                                else:
+                                    streak_s = 0
+                                    state["captcha_fade_stable_streak"] = 0
+
+                                if streak_s >= 2 or elapsed_fade >= 12.0:
+                                    next_sub = state.get("captcha_fade_sub_round", 0) + 1
+                                    state["captcha_fade_sub_round"] = next_sub
+                                    state["captcha_is_fade_recheck"] = True
+                                    state["captcha_fade_prev_gray"] = None
+                                    reason_f = "완전 안정화 완료" if streak_s >= 2 else f"12초 상한 도달(흰칸:{blank_cnt})"
+                                    dprint(key, f"🔄 [동적 타일 {reason_f} ({elapsed_fade:.1f}초)] 교체된 타일({changed_from_pre}칸) 재판독을 시작합니다. ({next_sub}/5)")
+                                    state["target_fsm"] = "CERTI_CAPTCHA_SOLVE"
+                                    state["cooldown"] = curr_time + g_val(0.20, 0.30)
+                                else:
+                                    state["captcha_fade_prev_gray"] = curr_gray_f.copy()
+                                    state["cooldown"] = curr_time + g_val(0.38, 0.45)
+                            else:
+                                # 동적 변화가 아직 없다면 네트워크 지연을 고려해 최대 3.2초까지만 지켜본 뒤 확인(confirm) 진행
+                                if elapsed_fade >= 3.2:
+                                    dprint(key, "✅ [정적 타일 확인] 그림 교체 없음 ➔ 스크롤 다운 후 확인(confirm) 버튼을 클릭합니다.")
+                                    state["captcha_is_fade_recheck"] = False
+                                    state["captcha_fade_sub_round"] = 0
+                                    state["captcha_scroll_cnt"] = 0
+                                    state["target_fsm"] = "CERTI_CAPTCHA_SCROLL"
+                                    state["cooldown"] = curr_time + g_val(0.15, 0.25)
+                                else:
+                                    state["captcha_fade_prev_gray"] = curr_gray_f.copy()
+                                    state["cooldown"] = curr_time + g_val(0.38, 0.45)
                         else:
                             state["cooldown"] = curr_time + 0.05
 
