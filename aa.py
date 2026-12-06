@@ -1016,6 +1016,7 @@ def alert_heartbeat_and_watchdog_thread():
             st["alert_weapon_broken_events"] = []
             st["alert_weapon_normal_streak"] = 0
             st["alert_weapon_last_broken_t"] = 0.0
+            st["auto_full_maint_from_idle_wander"] = False
             continue
 
         # ------------------------------------------------------------------
@@ -1168,6 +1169,7 @@ def alert_heartbeat_and_watchdog_thread():
             st["idle_mon_exp_events"] = []
             st["idle_mon_arrow_events"] = []
             st["idle_mon_last_sword_active"] = 0.0
+            st["auto_full_maint_from_idle_wander"] = False
         else:
             is_floor_moving = (
                 st.get("override_dungeon_name") in ("본던 5to6", "사던 3to4") or
@@ -1197,8 +1199,13 @@ def alert_heartbeat_and_watchdog_thread():
                     map_note = "미니맵 미매칭(마을 유력)" if st.get("dungeon_map_pos") is None else "미니맵 매칭됨(사냥터 끼임/배회)"
                     report_alert_to_cc(
                         key, "TOWN_IDLE_WANDER", "마을 IDLE 배회 의심",
-                        f"최근 2분 경험치:{len(exp_ev)}회 / 화살:{len(arr_ev)}회 / 칼커서 미감지:{int(no_sword_sec)}초 ({map_note})"
+                        f"최근 2분 경험치:{len(exp_ev)}회 / 화살:{len(arr_ev)}회 / 칼커서 미감지:{int(no_sword_sec)}초 ({map_note} / 자동 풀정비 진입)"
                     )
+                    st["idle_mon_active_sec"] = 0.0
+                    st["idle_mon_exp_events"] = []
+                    st["idle_mon_arrow_events"] = []
+                    st["idle_mon_last_sword_active"] = 0.0
+                    st["auto_full_maint_from_idle_wander"] = True
 # ==============================================================================
 
 # ==============================================================================
@@ -14061,6 +14068,79 @@ def ai_commander_worker(target_pc):
                         state["town_hk_checked"] = False
                         state["town_hk_f1_pressed"] = 0
                     continue
+
+                if state.get("auto_full_maint_from_idle_wander", False):
+                    fsm_iw_chk = str(state.get("target_fsm", ""))
+                    if (
+                        fsm_iw_chk.startswith(("TOWN_MAINT", "CERTI_", "DEATH", "WEAPON_REPAIR")) or
+                        fsm_iw_chk in ("SHUTDOWN_WAIT", "EMERGENCY_TELEPORT_VERIFY", "ABS_ESCAPE_VERIFY", "ABS_ESCAPE_F1_PREP") or
+                        state.get("town_thread_running", False)
+                    ):
+                        state["auto_full_maint_from_idle_wander"] = False
+                    elif not fsm_iw_chk.startswith(("BUFFING", "F1_INIT", "INV_CLEAN", "HK_HEAL_", "CHAT_RECOVER")):
+                        state["auto_full_maint_from_idle_wander"] = False
+                        dprint(key, f"🛠️ [마을 IDLE 배회 ➔ 자동 풀정비 전환] (기존 FSM:{fsm_iw_chk}) 모든 행동을 중단하고 일반 귀환 ➔ 풀정비 ➔ 사냥터 복귀를 시작합니다!")
+
+                        state["abort_macro"] = True
+                        with pico_queues[key].mutex:
+                            pico_queues[key].queue.clear()
+                        clear_movements_only(pico_queues[key])
+                        if state.get("sweep_active", False):
+                            pico_queues[key].put({"action": "SWEEP_STOP"})
+                            state["sweep_active"] = False
+                        if state.get("body_held", False):
+                            if picos.get(key) and pico_locks.get(key):
+                                send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 0, is_manual=True)
+                            state["body_held"] = False
+
+                        state["is_pulling"] = False
+                        state["is_attacking"] = False
+                        state["arrow_is_firing"] = False
+                        state["has_fired_arrow"] = False
+                        state["loot_state"] = "IDLE"
+                        state["hover_start_time"] = 0
+                        state["sword_verify_active"] = False
+                        state["special_ack_arrived"] = False
+                        state["loot_ack_arrived"] = False
+                        state["is_mptam_mode"] = False
+                        state["pending_mptam"] = False
+                        state["mptam_standby_guard"] = False
+                        state["mptam_extend_80"] = False
+                        state["mptam_extend_95"] = False
+                        state["is_active_standby"] = False
+                        state["help_requester"] = False
+                        state["helping_who"] = None
+                        state["req_party_buff"] = False
+                        state["party_buff_status"] = "IDLE"
+                        state["designated_base_node"] = None
+                        state["current_is_m_elf"] = False
+                        state["next_is_m_elf"] = False
+                        state["dungeon_map_pos"] = None
+                        state["dungeon_last_map_pos"] = None
+                        state["dungeon_global_path"] = []
+                        state["current_target_node"] = None
+                        state["is_out_of_zone"] = False
+                        state["portal_blind_mode"] = False
+                        state["back_node_escape_mode"] = False
+                        state["yolo_blind_active"] = False
+
+                        state["town_thread_running"] = False
+                        state["town_inv_cleaned_once"] = False
+                        state["town_wh_visited_for_weight"] = False
+                        state["town_shop_sold_once"] = False
+                        state["shop_sell_step"] = 1
+                        state["already_at_weapon_shop"] = False
+                        state["town_mp_rest_done"] = False
+                        state["town_hk_checked"] = False
+                        state["town_hk_f1_pressed"] = 0
+                        state["pick_retry_cnt"] = 0
+                        state.pop("found_items_history", None)
+                        state.pop("event_skip_maint", None)
+                        state["town_done_logged"] = False
+
+                        state["target_fsm"] = "TOWN_MAINT_NORMAL_RETURN"
+                        state["backup_target_fsm"] = "TOWN_MAINT_NORMAL_RETURN"
+                        state["cooldown"] = curr_time + 0.25
 
                 fsm_town = str(state.get("target_fsm", ""))
                 if fsm_town.startswith("TOWN_MAINT"):
