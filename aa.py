@@ -1231,6 +1231,7 @@ CURRENT_PROXY_TARGET_NUM = {
 }
 ALIVE_OTHER_PROXIES = []
 _LAST_PROXY_LOG_TIME = 0.0
+_PROXY_LAST_HIT_INFO = {}  # {pc_key: {"time": float, "target": str, "mode": str}}
 
 # 🔒 [중앙컴 IP 다중 인증 관리 장부] 최대 3대 동시 인증 허용 + 시차 입장(Burst 방지)
 _IP_LOCK_MUTEX = threading.Lock()
@@ -1794,6 +1795,8 @@ def _handle_proxy_client(client_sock, is_exit_server=False, pc_key=None):
                 return
 
             if target_num == my_num:
+                if pc_key:
+                    _PROXY_LAST_HIT_INFO[pc_key] = {"time": now_t, "target": my_num, "mode": "LOCAL_MY_PC"}
                 if now_t - _LAST_PROXY_LOG_TIME > 3.0:
                     print(f"🔗 [내 중앙컴 직결] {pc_key} 크롬 ➔ [본인 {my_num}번 중앙컴] 회선으로 직접 연결합니다!")
                     _LAST_PROXY_LOG_TIME = now_t
@@ -1802,6 +1805,8 @@ def _handle_proxy_client(client_sock, is_exit_server=False, pc_key=None):
                 if ehost:
                     try:
                         remote_sock = socket.create_connection((ehost, PROXY_DIRECT_EXIT_PORT), timeout=4.0)
+                        if pc_key:
+                            _PROXY_LAST_HIT_INFO[pc_key] = {"time": now_t, "target": target_num, "mode": "REMOTE_CENTRAL"}
                         if now_t - _LAST_PROXY_LOG_TIME > 3.0:
                             print(f"🔗 [프록시 우회 연결] {pc_key} 크롬 ➔ [{target_num}번 중앙컴({ehost})] 회선으로 정상 연결됨!")
                             _LAST_PROXY_LOG_TIME = now_t
@@ -1817,6 +1822,8 @@ def _handle_proxy_client(client_sock, is_exit_server=False, pc_key=None):
                     _proxy_pipe_sockets(remote_sock, client_sock)
                     return
                 else:
+                    if pc_key:
+                        _PROXY_LAST_HIT_INFO[pc_key] = {"time": now_t, "target": my_num, "mode": "FALLBACK_LOCAL"}
                     if now_t - _LAST_PROXY_LOG_TIME > 3.0:
                         print(f"🔗 [프록시 직결 모드] 현재 켜져 있는 타 중앙컴(31280)이 없어 내 중앙컴 회선으로 즉시 연결합니다!")
                         _LAST_PROXY_LOG_TIME = now_t
@@ -36201,18 +36208,141 @@ for i, pc in enumerate(MINI_PCS):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def check_edge_proxy_on_mini(target_key=key, btn_w=None):
+        p_serial = picos.get(target_key)
+        p_lock = pico_locks.get(target_key)
+        if not p_serial:
+            print(f"❌ [{target_key}] 피코가 연결되어 있지 않습니다!")
+            return
+
+        if ai_states.get(target_key, {}).get("is_hunt_active", False):
+            print(f"⚠️ [{target_key}] 사냥 가동 중입니다! 오작동 방지를 위해 사냥 정지 후 점검 버튼을 눌러주세요.")
+            if btn_w is not None:
+                root.after(0, lambda: btn_w.config(text="⚠️ 사냥정지 후 클릭", bg="#E65100"))
+                root.after(2000, lambda: btn_w.config(text="🔍 프록시 점검", bg="#00695C"))
+            return
+
+        my_num = get_my_central_num()
+        test_c = get_next_central_in_order(my_num)
+        CURRENT_PROXY_TARGET_NUM[target_key] = test_c
+        port_map = {"미니1": 31281, "미니2": 31282, "미니3": 31283, "미니4": 31284}
+        my_port = port_map.get(target_key, 31281)
+        host_ip = proxy_host_ip_var.get().strip()
+        check_start_t = time.time()
+
+        def _worker():
+            if btn_w is not None:
+                root.after(0, lambda: btn_w.config(text=f"⏳ {test_c}번컴 점검중...", bg="#F57C00", state="disabled"))
+            print(f"\n🔍 [{target_key}] 기본브라우저 엣지 프록시 점검 시작! (목표 우회: {test_c}번 중앙컴 / 입구: {host_ip}:{my_port})")
+
+            with pico_queues[target_key].mutex:
+                pico_queues[target_key].queue.clear()
+            reset_hw_key_states(p_serial)
+
+            def _tap(kcode, hold=0.055, wait=0.055):
+                send_keyboard_key(p_serial, p_lock, kcode, 1, is_manual=False)
+                time.sleep(hold)
+                send_keyboard_key(p_serial, p_lock, kcode, 0, is_manual=False)
+                time.sleep(wait)
+
+            def _type_url(url_str):
+                for ch in url_str:
+                    if ch == ':':
+                        send_keyboard_key(p_serial, p_lock, 129, 1, is_manual=False)
+                        time.sleep(0.055)
+                        send_keyboard_key(p_serial, p_lock, ord(';'), 1, is_manual=False)
+                        time.sleep(0.055)
+                        send_keyboard_key(p_serial, p_lock, ord(';'), 0, is_manual=False)
+                        time.sleep(0.055)
+                        send_keyboard_key(p_serial, p_lock, 129, 0, is_manual=False)
+                        time.sleep(0.065)
+                    else:
+                        _tap(ord(ch), hold=0.050, wait=0.045)
+
+            # 퍼플 말풍선과 동일하게 Win+R로 URL을 열어 윈도우 기본 브라우저 호출
+            send_keyboard_key(p_serial, p_lock, 131, 1, is_manual=False)
+            time.sleep(0.06)
+            _tap(114, hold=0.06, wait=0.06)
+            send_keyboard_key(p_serial, p_lock, 131, 0, is_manual=False)
+            time.sleep(0.70)
+
+            _tap(178, hold=0.05, wait=0.10)
+            _type_url("https://api.ipify.org")
+            _tap(176, hold=0.06, wait=1.0)
+
+            # 미니컴이 한글('가') 상태여 오류 팝업이 떴을 경우 영문 전환 후 1회 재실행
+            scr_chk = latest_frames.get(target_key)
+            if scr_chk is not None:
+                try:
+                    run_roi = cv2.cvtColor(scr_chk[420:550, 20:350], cv2.COLOR_BGR2GRAY)
+                    if float(np.mean(run_roi)) > 170.0:
+                        print(f"🔄 [{target_key}] 한글 입력 상태 감지 ➔ 영문 전환 후 URL을 다시 실행합니다.")
+                        _tap(32, hold=0.06, wait=0.35)
+                        _tap(178, hold=0.05, wait=0.15)
+                        _tap(234, hold=0.06, wait=0.25)
+                        _type_url("https://api.ipify.org")
+                        _tap(176, hold=0.06, wait=0.8)
+                except Exception:
+                    pass
+
+            hit_res = None
+            deadline = time.time() + 7.5
+            while time.time() < deadline:
+                info = _PROXY_LAST_HIT_INFO.get(target_key)
+                if info and info.get("time", 0.0) >= check_start_t:
+                    hit_res = info
+                    break
+                time.sleep(0.2)
+
+            if hit_res:
+                h_target = hit_res["target"]
+                h_mode = hit_res["mode"]
+                if h_mode == "REMOTE_CENTRAL":
+                    print(f"✅ [{target_key} 점검 통과!] 중앙컴 프록시({my_port}) ➔ [{h_target}번 중앙컴] 정상 우회 확인! (미니컴 화면에 타 중앙컴 IP가 떴는지 확인하세요)")
+                    if btn_w is not None:
+                        root.after(0, lambda t=h_target: btn_w.config(text=f"✅ 정상 ({t}번컴)", bg="#2E7D32", state="normal"))
+                else:
+                    print(f"⚠️ [{target_key} 프록시 연결됨] 중앙컴 프록시({my_port})는 정상 통과했으나 타 중앙컴 미응답으로 본인({h_target}번컴) 회선으로 연결됐습니다.")
+                    if btn_w is not None:
+                        root.after(0, lambda t=h_target: btn_w.config(text=f"⚠️ 프록시OK({t}번)", bg="#EF6C00", state="normal"))
+            else:
+                print(
+                    f"❌ [{target_key} 프록시 미적용 확정!] 7.5초간 중앙컴 프록시({my_port})로 접속된 기록이 없습니다!\n"
+                    f"   1) 열린 창이 크롬이면 ➔ 윈도우 기본 브라우저를 엣지로 변경하세요.\n"
+                    f"   2) 엣지가 열렸고 자체 IP가 떴으면 ➔ edge://policy 확인 후 '⚡ 엣지 프록시 설정' 재실행!\n"
+                    f"   3) '프록시 서버에 연결할 수 없음'이 떴으면 ➔ 중앙컴 IP({host_ip}) 또는 윈도우 방화벽(포트 {my_port}) 확인!"
+                )
+                if btn_w is not None:
+                    root.after(0, lambda: btn_w.config(text="❌ 미적용(자체IP)", bg="#C62828", state="normal"))
+
+            if btn_w is not None:
+                root.after(15000, lambda: btn_w.config(text="🔍 프록시 점검", bg="#00695C", state="normal"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     auth_edge_btn_frame = tk.Frame(tab_auth, bg=BG_PANEL)
     auth_edge_btn_frame.pack(side="top", fill="x", padx=10, pady=(1, 3))
     tk.Button(
         auth_edge_btn_frame,
-        text="⚡ 엣지 프록시 자동설정 + 기본브라우저 열기",
+        text="⚡ 엣지 프록시+기본브라우저 설정",
         font=("맑은 고딕", 8, "bold"),
         bg="#1565C0",
         fg="white",
         relief="flat",
         pady=2,
         command=lambda k=key: setup_edge_proxy_and_default_on_mini(k)
-    ).pack(side="left", fill="x", expand=True, padx=2)
+    ).pack(side="left", fill="x", expand=True, padx=(2, 2))
+    btn_check_edge_proxy = tk.Button(
+        auth_edge_btn_frame,
+        text="🔍 프록시 점검",
+        font=("맑은 고딕", 8, "bold"),
+        bg="#00695C",
+        fg="white",
+        relief="flat",
+        pady=2
+    )
+    btn_check_edge_proxy.config(command=lambda k=key, b=btn_check_edge_proxy: check_edge_proxy_on_mini(k, b))
+    btn_check_edge_proxy.pack(side="left", fill="x", expand=True, padx=(2, 2))
 
     auth_launch_frame = tk.Frame(tab_auth, bg=BG_PANEL)
     auth_launch_frame.pack(side="top", fill="x", padx=10, pady=(2, 4))
