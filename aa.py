@@ -704,8 +704,8 @@ _ALERT_ACTIVE_CODES = {}       # code -> last_sent_time (군주컴 [완료] 누�
 _STREAM_PUSH_ACTIVE = False
 _STREAM_STOP_EVENT = threading.Event()
 
-def report_alert_to_cc(key, code, title, detail):
-    """군주컴 9998 관제 보드로 이상 알림 1회 전송 (사용자 [완료] 전까지 동일 코드 중복 억제)"""
+def report_alert_to_cc(key, code, title, detail, force=False):
+    """군주컴 9998 관제 보드로 이상 알림 1회 전송 (force=True 시 중복 억제 무시하고 강제 발송)"""
     pc_num = str(get_my_central_num()).strip()
     if pc_num == "13":
         return False
@@ -713,7 +713,7 @@ def report_alert_to_cc(key, code, title, detail):
     now_t = time.time()
     code_s = str(code).strip()
     with _ALERT_LOCK:
-        if code_s in _ALERT_ACTIVE_CODES and (now_t - _ALERT_ACTIVE_CODES[code_s] < 3600.0):
+        if not force and code_s in _ALERT_ACTIVE_CODES and (now_t - _ALERT_ACTIVE_CODES[code_s] < 3600.0):
             return False
         _ALERT_ACTIVE_CODES[code_s] = now_t
     payload = {
@@ -745,6 +745,224 @@ def report_alert_to_cc(key, code, title, detail):
     threading.Thread(target=_send_async, daemon=True).start()
     return True
 
+_NON_INGAME_TMPL_CACHE = {}
+
+def detect_non_ingame_evidence(img_bgr, include_taskbar_12=True):
+    """바탕화면 아이콘(13/sub/1), 퍼플 말풍선(rec~3), 작업표시줄(purple_bar/12) 등 비-인게임 증거를 탐색합니다."""
+    if img_bgr is None or img_bgr.size == 0:
+        return None
+    h, w = img_bgr.shape[:2]
+
+    cand_list = [
+        ("13.png", ["qq/certi/13.png"], 0.80, None),
+        ("sub.png", ["qq/certi/sub.png", "qq/sub.png"], 0.80, None),
+        ("1.png", ["qq/certi/1.png"], 0.80, None),
+        ("rec.png", ["qq/certi/rec.png", "qq/certi/recerti/rec.png"], 0.80, None),
+        ("rec2.png", ["qq/certi/rec2.png", "qq/certi/recerti/rec2.png"], 0.80, None),
+        ("rec3.png", ["qq/certi/rec3.png", "qq/certi/recerti/rec3.png"], 0.80, None),
+        ("purple_bar.png", ["qq/certi/purple_bar.png"], 0.80, (0, 550, 800, 600)),
+    ]
+    if include_taskbar_12:
+        cand_list.append(("12.png", ["qq/certi/12.png"], 0.82, (0, 550, 800, 600)))
+
+    for label, paths, th, roi_rect in cand_list:
+        actual_p = next((p for p in paths if os.path.exists(p)), None)
+        if not actual_p:
+            continue
+        try:
+            mtime = os.path.getmtime(actual_p)
+            cached = _NON_INGAME_TMPL_CACHE.get(actual_p)
+            if not cached or cached.get("mtime") != mtime:
+                with open(actual_p, "rb") as _f:
+                    _arr = np.asarray(bytearray(_f.read()), dtype=np.uint8)
+                _bgra = cv2.imdecode(_arr, cv2.IMREAD_UNCHANGED)
+                if _bgra is not None:
+                    if len(_bgra.shape) == 3 and _bgra.shape[2] == 4:
+                        cached = {"color": _bgra[:, :, :3], "mask": _bgra[:, :, 3], "mtime": mtime}
+                    else:
+                        cached = {"color": _bgra[:, :, :3] if len(_bgra.shape) == 3 else cv2.cvtColor(_bgra, cv2.COLOR_GRAY2BGR), "mask": None, "mtime": mtime}
+                else:
+                    cached = {"color": None, "mask": None, "mtime": mtime}
+                _NON_INGAME_TMPL_CACHE[actual_p] = cached
+
+            tmpl = cached.get("color")
+            mask = cached.get("mask")
+            if tmpl is None:
+                continue
+
+            if roi_rect is not None:
+                rx1, ry1, rx2, ry2 = roi_rect
+                search_area = img_bgr[max(0, ry1):min(h, ry2), max(0, rx1):min(w, rx2)]
+            else:
+                search_area = img_bgr
+
+            if search_area.shape[0] < tmpl.shape[0] or search_area.shape[1] < tmpl.shape[1]:
+                continue
+
+            if mask is not None:
+                res = cv2.matchTemplate(search_area, tmpl, cv2.TM_CCORR_NORMED, mask=cv2.merge([mask] * 3))
+            else:
+                res = cv2.matchTemplate(search_area, tmpl, cv2.TM_CCOEFF_NORMED)
+            _, max_v, _, _ = cv2.minMaxLoc(res)
+            if not (np.isnan(max_v) or np.isinf(max_v)) and max_v >= th:
+                return label
+        except Exception:
+            continue
+    return None
+
+def _try_enter_desktop_recover(key, state, curr_time, alert_code, reason_txt, from_certi=False):
+    """바탕화면 이탈/게임 튕김 감지 시 관제 알림(GAME_CLOSED/CERTI_STUCK) + 20분 3회 제한 + 자동 복구 진입"""
+    fail_times = [t for t in state.get("desktop_recover_fail_times", []) if curr_time - t <= 1200.0]
+
+    if len(fail_times) >= 3:
+        state["desktop_recover_fail_times"] = fail_times
+        title_stop = "접속복구 3회실패(정지)" if alert_code == "CERTI_STUCK" else "게임복구 3회실패(정지)"
+        report_alert_to_cc(
+            key, alert_code, title_stop,
+            f"20분 내 자동복구 3회 초과 ({reason_txt}) ➔ 무한루프 방지 일시정지",
+            force=True
+        )
+        release_central_ip_lock_async(key)
+        state["abort_macro"] = True
+        with pico_queues[key].mutex:
+            pico_queues[key].queue.clear()
+        pico_queues[key].put({"action": "FORCE_RELEASE"})
+        state["is_paused"] = True
+        state["non_ingame_freeze"] = False
+        state["auto_recover_from_desktop"] = False
+        state["target_fsm"] = "IDLE"
+        state["backup_target_fsm"] = "IDLE"
+        dprint(key, f"🛑 [자동복구 3회 한도 도달] 20분 내 3회 초과({reason_txt})로 일시정지합니다.")
+        return False
+
+    fail_times.append(curr_time)
+    state["desktop_recover_fail_times"] = fail_times
+    title_go = "접속 이탈(자동복구)" if alert_code == "CERTI_STUCK" else "게임 꺼짐(자동복구)"
+    report_alert_to_cc(
+        key, alert_code, title_go,
+        f"{reason_txt} ➔ 자동 복구 진입 ({len(fail_times)}/3회)",
+        force=False
+    )
+
+    was_thread_running = state.get("town_thread_running", False)
+    state["is_paused"] = False
+    state["is_hunt_active"] = True
+    state["backup_hunt_active"] = True
+    state["death_detect_start"] = 0
+    state["last_death_val"] = 0.0
+    state["town_thread_running"] = False
+    state["non_ingame_freeze"] = False
+    state["auto_recover_from_desktop"] = False
+
+    release_central_ip_lock_async(key)
+    state["abort_macro"] = True
+    with pico_queues[key].mutex:
+        pico_queues[key].queue.clear()
+    clear_movements_only(pico_queues[key])
+    pico_queues[key].put({"action": "FORCE_RELEASE"})
+
+    if state.get("sweep_active", False):
+        pico_queues[key].put({"action": "SWEEP_STOP"})
+        state["sweep_active"] = False
+    if state.get("body_held", False):
+        if picos.get(key) and pico_locks.get(key):
+            send_keyboard_key(picos[key], pico_locks[key], 200, 0, is_manual=True)
+        state["body_held"] = False
+
+    state["is_attacking"] = False
+    state["arrow_is_firing"] = False
+    state["has_fired_arrow"] = False
+    state["arrow_empty_timer"] = 0.0
+    state["is_pulling"] = False
+    state["loot_state"] = "IDLE"
+    state["certi_last_box"] = None
+    state["certi_web_last_fsm"] = None
+
+    if not from_certi:
+        state["in_ingame_party"] = False
+        state["need_party_invite_req"] = True
+        state["is_invite_leader"] = False
+        state["had_party_as_leader"] = False
+        state["invite_group_join_time"] = 0.0
+        state["invite_leader_since"] = 0.0
+        state["party_order"] = []
+
+        raw_prev_fsm = str(state.get("target_fsm", "IDLE"))
+        if raw_prev_fsm.startswith("DEATH") and "pre_death_fsm_backup" in state:
+            prev_fsm = str(state.get("pre_death_fsm_backup", "IDLE"))
+        else:
+            prev_fsm = raw_prev_fsm
+
+        was_town_maint = (
+            prev_fsm.startswith("TOWN_MAINT") or
+            prev_fsm == "SHUTDOWN_WAIT" or
+            prev_fsm.startswith("WEAPON_REPAIR") or
+            was_thread_running or
+            (prev_fsm.startswith("INV_CLEAN") and str(state.get("inv_clean_done_next_fsm", "")).startswith("TOWN_MAINT")) or
+            (prev_fsm.startswith("HK_HEAL") and str(state.get("hk_return_fsm", "")).startswith("TOWN_MAINT")) or
+            (prev_fsm.startswith("BUFFING") and str(state.get("buff_return_fsm", "")).startswith("TOWN_MAINT"))
+        )
+        if was_town_maint:
+            eff_fsm = prev_fsm
+            if prev_fsm.startswith("INV_CLEAN"):
+                eff_fsm = str(state.get("inv_clean_done_next_fsm", "TOWN_MAINT_START"))
+            elif prev_fsm.startswith("HK_HEAL"):
+                eff_fsm = str(state.get("hk_return_fsm", "TOWN_MAINT_START"))
+            elif prev_fsm.startswith("BUFFING"):
+                eff_fsm = str(state.get("buff_return_fsm", "TOWN_MAINT_START"))
+
+            if eff_fsm in ["SHUTDOWN_WAIT", "TOWN_MAINT_NORMAL_RETURN"]:
+                state["shop_sell_step"] = 1
+                state["already_at_weapon_shop"] = False
+                state["town_shop_sold_once"] = False
+                state["backup_target_fsm_before_certi"] = "TOWN_MAINT_SHOP_SELL"
+            elif eff_fsm == "TOWN_MAINT_SHOP_SELL" or (eff_fsm == "TOWN_MAINT_START" and not state.get("town_shop_sold_once", False)):
+                if state.get("shop_sell_step", 0) not in [1, 2, 3]:
+                    state["shop_sell_step"] = 1
+                state["already_at_weapon_shop"] = False
+                state["town_shop_sold_once"] = False
+                state["backup_target_fsm_before_certi"] = "TOWN_MAINT_SHOP_SELL"
+            elif eff_fsm in ["TOWN_MAINT_EMERGENCY_BUY_ARROW", "TOWN_MAINT_CHOLGI_STEAL"]:
+                state["backup_target_fsm_before_certi"] = eff_fsm
+            elif eff_fsm in ["TOWN_MAINT_DONE", "TOWN_MAINT_ROUTE_CHECK"]:
+                state["backup_target_fsm_before_certi"] = "TOWN_MAINT_ROUTE_CHECK"
+            elif eff_fsm == "TOWN_MAINT_BUFF":
+                state["backup_target_fsm_before_certi"] = "TOWN_MAINT_BUFF"
+            elif eff_fsm in ["TOWN_MAINT_RETURN", "TOWN_MAINT_RETURN_MP_REST", "TOWN_MAINT_REENTRY_WAIT", "TOWN_MAINT_VERIFY_ENTRY", "TOWN_MAINT_SUDUN_RUSH_LOCKED", "TOWN_MAINT_WAIT_ENTER"]:
+                state["backup_target_fsm_before_certi"] = "TOWN_MAINT_RETURN"
+            else:
+                state["backup_target_fsm_before_certi"] = "TOWN_MAINT_WH_GO"
+        elif prev_fsm in ["PARTY_WAIT", "PARTY_ACTIVE_STANDBY"]:
+            state["backup_target_fsm_before_certi"] = prev_fsm
+        else:
+            state["backup_target_fsm_before_certi"] = "IDLE"
+
+        # 단순 최소화(12.png 복귀) 시 원복할 수 있도록 계열/라이트 잔여시간 별도 백업 후 동결
+        state["certi_recover_orig_elem_rem"] = max(0.0, state.get("buff_element_time", 0.0) - curr_time)
+        state["certi_recover_orig_light_rem"] = max(0.0, state.get("buff_light_time", 0.0) - curr_time)
+        state["buff_element_time"] = 0.0
+        state["buff_light_time"] = 0.0
+        state["post_certi_fast_buffs"] = {"element", "light"}
+        freeze_keys = ["windwalk", "shield", "holy", "enchant", "blessed", "dex", "decrease", "extra_f10", "blue_pot"]
+        state["certi_frozen_buffs"] = {
+            bk: max(0.0, state.get(f"buff_{bk}_time", 0.0) - curr_time)
+            for bk in freeze_keys
+        }
+        state["certi_haste_elapsed"] = (curr_time - state["last_haste_time"]) if state.get("last_haste_time", 0.0) > 0.0 else None
+        state["certi_real_buff_elapsed"] = (curr_time - state["real_buff_time"]) if state.get("real_buff_time", 0.0) > 0.0 else None
+        save_buff_times(ai_states)
+        state["certi_rec_web_retry_cnt"] = 0
+
+    state["certi_from_closed_game"] = True
+    state["certi_recover_enter_t"] = curr_time
+    state["certi_post13_last_fsm"] = None
+    state["certi_post13_desktop_start"] = 0.0
+    state["target_fsm"] = "CERTI_DESKTOP_RECOVER"
+    state["backup_target_fsm"] = "CERTI_DESKTOP_RECOVER"
+    state["cooldown"] = curr_time + 0.3
+    dprint(key, f"🛠️ [자동 복구 진입 ({len(fail_times)}/3회)] 사유: {reason_txt} ➔ 12.png 확인 후 게임 재실행/선인증 분기를 시작합니다.")
+    return True
+
 def _alert_handle_resolved_codes(key, resolved_list):
     """군주컴에서 사용자가 [완료]를 누른 코드의 잠금과 타이머를 초기화합니다."""
     if not resolved_list or key not in ai_states:
@@ -761,9 +979,11 @@ def _alert_handle_resolved_codes(key, resolved_list):
             st["obs_move_pending"] = False
         elif c == "GAME_CLOSED":
             st["alert_no_dragon_start"] = 0.0
+            st["desktop_recover_fail_times"] = []
         elif c in ("CERTI_STUCK", "CERTI_FAIL_LOOP"):
             st["alert_certi_ip_elapsed"] = 0.0
             st["alert_certi_total_fails"] = 0
+            st["desktop_recover_fail_times"] = []
         elif c == "TOWN_IDLE_WANDER":
             st["idle_mon_active_sec"] = 0.0
             st["idle_mon_exp_events"] = []
@@ -1039,7 +1259,7 @@ def alert_heartbeat_and_watchdog_thread():
                     st["obs_stuck_count"] = 0
 
         # ------------------------------------------------------------------
-        # 3) [조건 4] 게임 꺼짐 감지 (인증/사망/수동 제외, 용머리 20초 연속 미감지)
+        # 3) [조건 4] 게임 꺼짐 감지 + 바탕화면 2차 피해 차단 + 12초 자동 복구 트리거
         # ------------------------------------------------------------------
         if not is_manual_now and not raw_fsm.startswith("CERTI_") and not raw_fsm.startswith("DEATH") and img_bgr is not None:
             try:
@@ -1047,18 +1267,41 @@ def alert_heartbeat_and_watchdog_thread():
                 chatup_ok = (not dragon_ok) and (find_chatup_in_roi(img_bgr, th=0.75) is not None)
                 if dragon_ok or chatup_ok:
                     st["alert_no_dragon_start"] = 0.0
+                    st["non_ingame_freeze"] = False
+                    if st.get("ingame_healthy_since", 0.0) == 0.0:
+                        st["ingame_healthy_since"] = now_t
+                    elif st.get("desktop_recover_fail_times") and (now_t - st["ingame_healthy_since"] >= 180.0):
+                        st["desktop_recover_fail_times"] = []
+                        st["certi_rec_web_retry_cnt"] = 0
                 else:
+                    st["ingame_healthy_since"] = 0.0
                     if st.get("alert_no_dragon_start", 0.0) == 0.0:
                         st["alert_no_dragon_start"] = now_t
-                    elif now_t - st["alert_no_dragon_start"] >= 20.0:
-                        report_alert_to_cc(
-                            key, "GAME_CLOSED", "게임 꺼짐 의심",
-                            f"용머리(dragon.png) {int(now_t - st['alert_no_dragon_start'])}초 연속 미감지 (FSM:{raw_fsm})"
-                        )
+                    else:
+                        no_drg_elapsed = now_t - st["alert_no_dragon_start"]
+                        non_ingame_ev = detect_non_ingame_evidence(img_bgr, include_taskbar_12=True) if no_drg_elapsed >= 2.0 else None
+
+                        # 바탕화면 증거가 잡히거나 4초 이상 용머리/chatup 둘 다 없으면 2차 피해(F1/Ctrl+M/랜덤클릭) 동결
+                        if non_ingame_ev is not None or no_drg_elapsed >= 4.0:
+                            st["non_ingame_freeze"] = True
+
+                        # 12초 이상 미감지 + 비-인게임 화면 증거 확인 시 자동 복구 발동
+                        if no_drg_elapsed >= 12.0 and non_ingame_ev is not None:
+                            st["auto_recover_reason"] = f"인게임 튕김({non_ingame_ev} 감지 / {int(no_drg_elapsed)}초 / FSM:{raw_fsm})"
+                            st["auto_recover_from_desktop"] = True
+                            st["alert_no_dragon_start"] = 0.0
+                        # 비-인게임 증거 없는 완전 먹통/OBS 뻑은 오작동 방지를 위해 기존처럼 20초 알림만 발송
+                        elif no_drg_elapsed >= 20.0:
+                            report_alert_to_cc(
+                                key, "GAME_CLOSED", "게임 꺼짐 의심",
+                                f"용머리(dragon.png) {int(no_drg_elapsed)}초 연속 미감지 (FSM:{raw_fsm} / 바탕화면 미감지)"
+                            )
             except Exception:
                 pass
         else:
             st["alert_no_dragon_start"] = 0.0
+            if raw_fsm.startswith("CERTI_") or is_manual_now:
+                st["non_ingame_freeze"] = False
 
         # ------------------------------------------------------------------
         # 4) [조건 5] 인증 오래함 (동일 IP 순수 시도 3분 초과 / IP대기·딜레이·fail교체 제외 + fail 15회 무한루프)
@@ -7688,7 +7931,8 @@ def update_arrow_status(key, img_bgr, curr_time):
                 state["arrow_fire_count"] = 0
 
     if state.get("arrow_empty_timer", 0) > 0 and curr_time > state["arrow_empty_timer"]:
-        pico_queues[key].put({"action": "HOLD_KEY", "keycode": KEY_F1, "duration": 0.1})
+        if not state.get("non_ingame_freeze", False):
+            pico_queues[key].put({"action": "HOLD_KEY", "keycode": KEY_F1, "duration": 0.1})
         state["arrow_empty_timer"] = 0.0
 
     state["arrow_image"] = gray
@@ -8559,6 +8803,18 @@ def ai_commander_worker(target_pc):
                         state["cooldown"] = curr_time + 0.5
                         is_certi_mode = True
 
+            # 🛠️ [사냥/정비 중 튕김 자동 복구 가로채기] 워치독이 비-인게임 12초 확정을 올리면 즉시 복구 FSM 진입
+            if (
+                not is_certi_mode and
+                state.get("auto_recover_from_desktop", False) and
+                state.get("backup_hunt_active", state.get("is_hunt_active", False)) and
+                active_manual_target != key
+            ):
+                rec_reason = str(state.pop("auto_recover_reason", "게임 튕김/바탕화면 감지"))
+                if _try_enter_desktop_recover(key, state, curr_time, "GAME_CLOSED", rec_reason, from_certi=False):
+                    current_fsm = "CERTI_DESKTOP_RECOVER"
+                    is_certi_mode = True
+
             # 🚨 [방어막 가동] 인증 모드에 진입했다면 인게임 처리 일절 스킵
             if is_certi_mode:
                 # 1) 🛑 GUI에서 '사냥 정지' 버튼을 눌렀을 때만 인증을 완전 취소하고 초기화!
@@ -8984,71 +9240,102 @@ def ai_commander_worker(target_pc):
                 if current_fsm not in post13_retry_map:
                     state["certi_post13_last_fsm"] = None
                     state["certi_post13_step_start"] = curr_time
+                    state["certi_post13_total_start"] = curr_time
+                    state["certi_post13_desktop_start"] = 0.0
                     state["certi_post13_cursor_moved"] = False
                 else:
                     if state.get("certi_post13_last_fsm") != current_fsm:
                         state["certi_post13_last_fsm"] = current_fsm
                         state["certi_post13_step_start"] = curr_time
+                        state["certi_post13_total_start"] = curr_time
+                        state["certi_post13_desktop_start"] = 0.0
                         state["certi_post13_cursor_moved"] = False
-                    elif not is_hw_working and curr_time >= state.get("cooldown", 0) and (curr_time - state.get("certi_post13_step_start", curr_time) >= 5.0):
-                        retry_info = post13_retry_map[current_fsm]
-                        # 1) 현재 단계 이미지 또는 recerti(re1~n) 이미지가 이미 떴는지 먼저 확인
-                        curr_target_visible = (
-                            any(find_certi_img(c_img, th=0.82) is not None for c_img in retry_info["curr_imgs"]) or
-                            (find_any_recerti_img(th=0.82)[0] is not None)
-                        )
-
-                        if curr_target_visible:
-                            # 커서를 치운 덕분에 현재 단계 이미지가 보이기 시작했다면 타이머만 리셋하고 즉시 아래 본문에서 클릭 진행
-                            state["certi_post13_step_start"] = curr_time
-                            state["certi_post13_cursor_moved"] = False
-                        else:
-                            # 2) 아직 커서를 안 치웠다면 커서가 이전 단계 이미지를 가리고 있을 수 있으므로 옆으로 먼저 이동
-                            if not state.get("certi_post13_cursor_moved", False):
-                                real_c = find_cursor_pos(img_bgr, last_pos=state.get("cursor_pos", [400, 300]), allow_full_scan=True, is_certi_mode=True)
-                                cur_cx, cur_cy = real_c if real_c else state.get("cursor_pos", [400, 300])
-                                state["cursor_pos"] = [cur_cx, cur_cy]
-
-                                offset_x = int(round(g_val(85, 120))) * (-1 if cur_cx > 400 else 1)
-                                offset_y = int(round(g_val(65, 95))) * (-1 if cur_cy > 300 else 1)
-                                evade_tx = int(max(40, min(w - 40, cur_cx + offset_x)))
-                                evade_ty = int(max(40, min(h - 40, cur_cy + offset_y)))
-
-                                dx_ev, dy_ev = evade_tx - cur_cx, evade_ty - cur_cy
-                                dist_ev = math.hypot(dx_ev, dy_ev)
-                                dur_ev = apply_human_variance(0.08 + 0.035 * math.log2((dist_ev / 20.0) + 1.0) if dist_ev > 0 else 0.08)
-
-                                deltas_ev = generate_human_deltas(dx_ev, dy_ev, duration=dur_ev, behavior="CERTI", key=key)
-                                if deltas_ev:
-                                    pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": deltas_ev})
-                                state["cursor_pos"] = [evade_tx, evade_ty]
-                                state["real_cursor_pos"] = [evade_tx, evade_ty]
-                                state["certi_post13_cursor_moved"] = True
-                                state["cooldown"] = curr_time + dur_ev + g_val(0.25, 0.35)
-                                dprint(key, f"👀 [5초 정체 ➔ 커서 회피] '{current_fsm}' 단계 5초 경과! 커서 가림 방지를 위해 마우스를 ({evade_tx}, {evade_ty})로 치운 뒤 이전 이미지를 확인합니다.")
-                                continue
+                    elif not is_hw_working and curr_time >= state.get("cooldown", 0):
+                        # 🛡️ 접속 단계(15~용머리)에서 게임이 튕겨 바탕화면으로 이탈했거나 45~60초 장기 정체 시 즉시 자동 복구!
+                        if current_fsm != "CERTI_FIND_QUIT":
+                            has_12_bar = find_certi_img("12.png", th=0.82, roi_rect=(0, 550, 800, 600)) is not None
+                            desk_ev = detect_non_ingame_evidence(img_bgr, include_taskbar_12=False) if not has_12_bar else None
+                            if desk_ev is not None:
+                                if state.get("certi_post13_desktop_start", 0.0) == 0.0:
+                                    state["certi_post13_desktop_start"] = curr_time
+                                elif curr_time - state["certi_post13_desktop_start"] >= 5.0:
+                                    _try_enter_desktop_recover(
+                                        key, state, curr_time, "CERTI_STUCK",
+                                        f"접속 단계({current_fsm}) 중 바탕화면({desk_ev}) 5초 연속 이탈 감지",
+                                        from_certi=True
+                                    )
+                                    continue
                             else:
-                                # 3) 커서를 치운 직후 화면에서 이전 단계 이미지가 아직 남아있는지 스캔
-                                found_prev_fsm = None
-                                found_prev_img = None
-                                for p_img, p_fsm in retry_info["prev_list"]:
-                                    if find_certi_img(p_img, th=0.82) is not None:
-                                        found_prev_img = p_img
-                                        found_prev_fsm = p_fsm
-                                        break
+                                state["certi_post13_desktop_start"] = 0.0
 
-                                if found_prev_fsm:
-                                    dprint(key, f"🔄 [클릭 미스 복구] 커서 이동 후에도 이전 단계 이미지('{found_prev_img}')가 화면에 남아있습니다! 이전 단계('{found_prev_fsm}')로 돌아가 다시 클릭합니다!")
-                                    state["target_fsm"] = found_prev_fsm
-                                    state["certi_post13_last_fsm"] = found_prev_fsm
-                                    state["certi_post13_step_start"] = curr_time
-                                    state["certi_post13_cursor_moved"] = False
-                                    state["cooldown"] = curr_time + g_val(0.15, 0.25)
+                            stage_max_sec = 60.0 if current_fsm == "CERTI_WAIT_DRAGON" else 45.0
+                            if curr_time - state.get("certi_post13_total_start", curr_time) >= stage_max_sec:
+                                _try_enter_desktop_recover(
+                                    key, state, curr_time, "CERTI_STUCK",
+                                    f"접속 단계({current_fsm}) {int(stage_max_sec)}초 초과 정체",
+                                    from_certi=True
+                                )
+                                continue
+
+                        if curr_time - state.get("certi_post13_step_start", curr_time) >= 5.0:
+                            retry_info = post13_retry_map[current_fsm]
+                            # 1) 현재 단계 이미지 또는 recerti(re1~n) 이미지가 이미 떴는지 먼저 확인
+                            curr_target_visible = (
+                                any(find_certi_img(c_img, th=0.82) is not None for c_img in retry_info["curr_imgs"]) or
+                                (find_any_recerti_img(th=0.82)[0] is not None)
+                            )
+
+                            if curr_target_visible:
+                                # 커서를 치운 덕분에 현재 단계 이미지가 보이기 시작했다면 타이머만 리셋하고 즉시 아래 본문에서 클릭 진행
+                                state["certi_post13_step_start"] = curr_time
+                                state["certi_post13_cursor_moved"] = False
+                            else:
+                                # 2) 아직 커서를 안 치웠다면 커서가 이전 단계 이미지를 가리고 있을 수 있으므로 옆으로 먼저 이동
+                                if not state.get("certi_post13_cursor_moved", False):
+                                    real_c = find_cursor_pos(img_bgr, last_pos=state.get("cursor_pos", [400, 300]), allow_full_scan=True, is_certi_mode=True)
+                                    cur_cx, cur_cy = real_c if real_c else state.get("cursor_pos", [400, 300])
+                                    state["cursor_pos"] = [cur_cx, cur_cy]
+
+                                    offset_x = int(round(g_val(85, 120))) * (-1 if cur_cx > 400 else 1)
+                                    offset_y = int(round(g_val(65, 95))) * (-1 if cur_cy > 300 else 1)
+                                    evade_tx = int(max(40, min(w - 40, cur_cx + offset_x)))
+                                    evade_ty = int(max(40, min(h - 40, cur_cy + offset_y)))
+
+                                    dx_ev, dy_ev = evade_tx - cur_cx, evade_ty - cur_cy
+                                    dist_ev = math.hypot(dx_ev, dy_ev)
+                                    dur_ev = apply_human_variance(0.08 + 0.035 * math.log2((dist_ev / 20.0) + 1.0) if dist_ev > 0 else 0.08)
+
+                                    deltas_ev = generate_human_deltas(dx_ev, dy_ev, duration=dur_ev, behavior="CERTI", key=key)
+                                    if deltas_ev:
+                                        pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": deltas_ev})
+                                    state["cursor_pos"] = [evade_tx, evade_ty]
+                                    state["real_cursor_pos"] = [evade_tx, evade_ty]
+                                    state["certi_post13_cursor_moved"] = True
+                                    state["cooldown"] = curr_time + dur_ev + g_val(0.25, 0.35)
+                                    dprint(key, f"👀 [5초 정체 ➔ 커서 회피] '{current_fsm}' 단계 5초 경과! 커서 가림 방지를 위해 마우스를 ({evade_tx}, {evade_ty})로 치운 뒤 이전 이미지를 확인합니다.")
                                     continue
                                 else:
-                                    # 이전 이미지도 없다면 정상적으로 로딩/화면 전환 중인 상태이므로 타이머만 갱신하고 계속 대기
-                                    state["certi_post13_step_start"] = curr_time
-                                    state["certi_post13_cursor_moved"] = False
+                                    # 3) 커서를 치운 직후 화면에서 이전 단계 이미지가 아직 남아있는지 스캔
+                                    found_prev_fsm = None
+                                    found_prev_img = None
+                                    for p_img, p_fsm in retry_info["prev_list"]:
+                                        if find_certi_img(p_img, th=0.82) is not None:
+                                            found_prev_img = p_img
+                                            found_prev_fsm = p_fsm
+                                            break
+
+                                    if found_prev_fsm:
+                                        dprint(key, f"🔄 [클릭 미스 복구] 커서 이동 후에도 이전 단계 이미지('{found_prev_img}')가 화면에 남아있습니다! 이전 단계('{found_prev_fsm}')로 돌아가 다시 클릭합니다!")
+                                        state["target_fsm"] = found_prev_fsm
+                                        state["certi_post13_last_fsm"] = found_prev_fsm
+                                        state["certi_post13_step_start"] = curr_time
+                                        state["certi_post13_cursor_moved"] = False
+                                        state["cooldown"] = curr_time + g_val(0.15, 0.25)
+                                        continue
+                                    else:
+                                        # 이전 이미지도 없다면 정상적으로 로딩/화면 전환 중인 상태이므로 타이머만 갱신하고 계속 대기
+                                        state["certi_post13_step_start"] = curr_time
+                                        state["certi_post13_cursor_moved"] = False
 
                 if curr_time >= state.get("cooldown", 0) and (not is_hw_working or current_fsm == "CERTI_MOVE_VERIFY"):
 
@@ -9059,8 +9346,145 @@ def ai_commander_worker(target_pc):
                     } and check_and_handle_captcha_block():
                         continue
 
+                    # 🛠️ 통합 스마트 복구 1단계: 현재 화면 확인 ➔ 12.png 잔류 확인 ➔ 없으면 무조건 13.png 실행(8초 rec.png 자동 분기)
+                    if current_fsm == "CERTI_DESKTOP_RECOVER":
+                        if check_dragon_head_1st_stage(img_bgr) or find_certi_img("dragon.png", th=0.82):
+                            dprint(key, "✅ [자동복구 - 인게임 화면 확인] 이미 게임이 정상 실행 중입니다! 이전 상태로 복귀합니다.")
+                            orig_el = state.pop("certi_recover_orig_elem_rem", None)
+                            orig_lt = state.pop("certi_recover_orig_light_rem", None)
+                            if orig_el is not None:
+                                state["buff_element_time"] = curr_time + orig_el
+                            if orig_lt is not None:
+                                state["buff_light_time"] = curr_time + orig_lt
+                            state.pop("certi_frozen_buffs", None)
+                            state.pop("certi_haste_elapsed", None)
+                            state.pop("certi_real_buff_elapsed", None)
+                            state["non_ingame_freeze"] = False
+                            state["was_manual_mode"] = True
+                            state["target_fsm"] = state.get("backup_target_fsm_before_certi", "IDLE")
+                            state["cooldown"] = curr_time + 0.3
+                        elif find_certi_img("certi.png", th=0.85):
+                            dprint(key, "🚨 [자동복구 - certi.png 포착] 인증 팝업 확인! ok2 ➔ quit 후 웹인증을 진행합니다.")
+                            state["certi_need_web_after_quit"] = True
+                            state["certi_from_closed_game"] = True
+                            state["certi_ok2_find_start"] = curr_time
+                            state["certi_ok2_evaded"] = False
+                            state["target_fsm"] = "CERTI_FIND_OK2_FIRST"
+                            state["cooldown"] = curr_time + 0.2
+                        elif find_certi_img("ticket2.png", th=0.85) or find_certi_img("qq/ticket2.png", th=0.85):
+                            dprint(key, "🚨 [자동복구 - ticket2.png 포착] 이용시간 만료 확인! ok2 ➔ quit 후 13.png로 재접속합니다.")
+                            state["certi_need_web_after_quit"] = False
+                            state["certi_ok2_find_start"] = curr_time
+                            state["certi_ok2_evaded"] = False
+                            state["target_fsm"] = "CERTI_FIND_OK2_FIRST"
+                            state["cooldown"] = curr_time + 0.2
+                        else:
+                            pos_re_rec, re_name_rec = find_any_recerti_img(th=0.82)
+                            if pos_re_rec:
+                                handle_recerti_branch(pos_re_rec, re_name_rec, "자동복구 중 오류창")
+                            else:
+                                pos_12_rec = find_certi_img("12.png", th=0.82, roi_rect=(0, 550, 800, 600))
+                                if pos_12_rec:
+                                    dprint(key, f"🔎 [자동복구 - 12.png 잔류 발견] 작업표시줄 리니지 창({pos_12_rec[0]}, {pos_12_rec[1]})을 클릭해 상태를 점검합니다.")
+                                    state["certi_recover_12_start"] = curr_time + 0.8
+                                    start_certi_move_and_action(
+                                        pos_12_rec[0], pos_12_rec[1],
+                                        next_fsm="CERTI_DESKTOP_RECOVER_CHECK_12",
+                                        double=False,
+                                        post_wait=0.8,
+                                        desc="자동복구 12.png 창 활성화"
+                                    )
+                                else:
+                                    dprint(key, "🚀 [자동복구 ➔ 13.png 선실행] 작업표시줄 12.png 없음! 13.png 실행 후 퍼플 rec.png(8초) 여부로 접속/선인증을 자동 분기합니다.")
+                                    state.pop("certi_recover_orig_elem_rem", None)
+                                    state.pop("certi_recover_orig_light_rem", None)
+                                    state["certi_from_closed_game"] = True
+                                    state["certi_13_wait_mode"] = "CLOSED_START"
+                                    state["certi_next_desktop_time"] = 0.0
+                                    state["target_fsm"] = "CERTI_STEP_13_FIND"
+                                    state["cooldown"] = curr_time + 0.2
+
+                    # 🛠️ 통합 스마트 복구 2단계: 12.png 클릭 후 살아있는 창인지/팝업인지/응답없음인지 판독
+                    elif current_fsm == "CERTI_DESKTOP_RECOVER_CHECK_12":
+                        if check_dragon_head_1st_stage(img_bgr) or find_certi_img("dragon.png", th=0.82):
+                            dprint(key, "✅ [단순 최소화 복구 성공] 12.png 클릭 후 용머리 확인! 버프를 보존한 채 이전 상태로 복귀합니다.")
+                            orig_el = state.pop("certi_recover_orig_elem_rem", None)
+                            orig_lt = state.pop("certi_recover_orig_light_rem", None)
+                            if orig_el is not None:
+                                state["buff_element_time"] = curr_time + orig_el
+                            if orig_lt is not None:
+                                state["buff_light_time"] = curr_time + orig_lt
+                            state.pop("certi_frozen_buffs", None)
+                            state.pop("certi_haste_elapsed", None)
+                            state.pop("certi_real_buff_elapsed", None)
+                            state["non_ingame_freeze"] = False
+                            state["was_manual_mode"] = True
+                            state["target_fsm"] = state.get("backup_target_fsm_before_certi", "IDLE")
+                            state["cooldown"] = curr_time + 0.3
+                        elif find_certi_img("certi.png", th=0.85):
+                            dprint(key, "🚨 [12.png 창에서 certi.png 확인] ok2 ➔ quit 후 웹인증으로 전환합니다.")
+                            state["certi_need_web_after_quit"] = True
+                            state["certi_from_closed_game"] = True
+                            state["certi_ok2_find_start"] = curr_time
+                            state["certi_ok2_evaded"] = False
+                            state["target_fsm"] = "CERTI_FIND_OK2_FIRST"
+                            state["cooldown"] = curr_time + 0.2
+                        elif find_certi_img("ticket2.png", th=0.85) or find_certi_img("qq/ticket2.png", th=0.85):
+                            dprint(key, "🚨 [12.png 창에서 ticket2.png 확인] ok2 ➔ quit 후 13.png로 재접속합니다.")
+                            state["certi_need_web_after_quit"] = False
+                            state["certi_ok2_find_start"] = curr_time
+                            state["certi_ok2_evaded"] = False
+                            state["target_fsm"] = "CERTI_FIND_OK2_FIRST"
+                            state["cooldown"] = curr_time + 0.2
+                        elif find_any_recerti_img(th=0.82)[0] is not None:
+                            pos_re_12, re_name_12 = find_any_recerti_img(th=0.82)
+                            handle_recerti_branch(pos_re_12, re_name_12, "12.png 복구 창 오류")
+                        elif find_certi_img("ok2.png", th=0.82):
+                            state["certi_need_web_after_quit"] = False
+                            state["certi_ok2_find_start"] = curr_time
+                            state["certi_ok2_evaded"] = False
+                            state["target_fsm"] = "CERTI_FIND_OK2_FIRST"
+                            state["cooldown"] = curr_time + 0.2
+                        elif find_certi_img("quit.png", th=0.82):
+                            state["certi_need_web_after_quit"] = False
+                            state["target_fsm"] = "CERTI_FIND_QUIT"
+                            state["cooldown"] = curr_time + 0.2
+                        elif find_certi_img("17.png", th=0.82):
+                            state["target_fsm"] = "CERTI_STEP_17_FIND"
+                            state["cooldown"] = curr_time + 0.2
+                        elif find_certi_img("login.png", th=0.82) or find_certi_img("ticket.png", th=0.82):
+                            state["target_fsm"] = "CERTI_AFTER_16_BRANCH"
+                            state["cooldown"] = curr_time + 0.2
+                        elif find_certi_img("16.png", th=0.82):
+                            state["target_fsm"] = "CERTI_STEP_16_FIND"
+                            state["cooldown"] = curr_time + 0.2
+                        elif find_certi_img("15.png", th=0.82):
+                            state["target_fsm"] = "CERTI_STEP_15_FIND"
+                            state["cooldown"] = curr_time + 0.2
+                        elif find_certi_img("14.png", th=0.82):
+                            state["target_fsm"] = "CERTI_WAIT_GAME_LAUNCH"
+                            state["cooldown"] = curr_time + 0.2
+                        elif curr_time - state.get("certi_recover_12_start", curr_time) >= 3.0:
+                            state.pop("certi_recover_orig_elem_rem", None)
+                            state.pop("certi_recover_orig_light_rem", None)
+                            if find_certi_img("12.png", th=0.82, roi_rect=(0, 550, 800, 600)) is not None:
+                                dprint(key, "💀 [응답없음/크래시 잔류 확정] 12.png 클릭 3초 후에도 정상 화면 없음! 작업관리자 강종 후 13.png로 재실행합니다.")
+                                state["recerti_after_kill_to_13"] = True
+                                pico_queues[key].put({"action": "HOME_MACRO"})
+                                state["target_fsm"] = "CERTI_RECERTI_OPEN_TM"
+                                state["cooldown"] = curr_time + g_val(1.2, 1.5)
+                            else:
+                                dprint(key, "🚀 [12.png 소멸 확인 ➔ 13.png 실행] 게임이 완전 종료되었으므로 13.png부터 재실행합니다.")
+                                state["certi_from_closed_game"] = True
+                                state["certi_13_wait_mode"] = "CLOSED_START"
+                                state["certi_next_desktop_time"] = 0.0
+                                state["target_fsm"] = "CERTI_STEP_13_FIND"
+                                state["cooldown"] = curr_time + 0.2
+                        else:
+                            state["cooldown"] = curr_time + 0.2
+
                     # 🔍 0-A단계: 수동 모드([`]) 종료 직후 현재 화면을 분석하여 알맞은 단계로 자동 점프!
-                    if current_fsm == "CERTI_AUTO_RESUME_SCAN":
+                    elif current_fsm == "CERTI_AUTO_RESUME_SCAN":
                         resume_fsm = None
                         resume_desc = ""
                         auto_cap_on = settings.get("auth_auto_captcha", False)
@@ -10597,52 +11021,70 @@ def ai_commander_worker(target_pc):
                                     state["target_fsm"] = "CERTI_RECERTI_OPEN_TM"
                                     state["cooldown"] = curr_time + g_val(1.2, 1.6)
                                 else:
-                                    # 2) waiting.png 미출현 상태에서 rec.png / rec2.png / rec3.png 10초 지속 감지 및 1분 타임아웃 체크
-                                    if not state.get("certi_waiting_seen", False):
-                                        pos_wait = find_certi_img("waiting.png", th=0.82)
-                                        if pos_wait:
-                                            state["certi_waiting_seen"] = True
-                                            state["certi_rec_seen_time"] = 0.0
-                                            state["certi_rec_miss_cnt"] = 0
-                                            dprint(key, "✅ [정상 구동 확인] 'waiting.png' 감지됨! (rec~3 감시 해제) 이제 14.png가 뜰 때까지 대기합니다.")
-                                        else:
-                                            pos_rec, rec_name = None, ""
-                                            for r_fname in ("rec.png", "rec2.png", "rec3.png"):
-                                                pos_rec = find_certi_img(r_fname, th=0.82) or find_certi_img(f"recerti/{r_fname}", th=0.82)
-                                                if pos_rec:
-                                                    rec_name = r_fname
-                                                    break
-
+                                    # 2) waiting.png 실시간 확인 + (waiting 미표시 시) rec~3 8초 연속 감지 + 60/90초 구동 타임아웃
+                                    pos_wait = find_certi_img("waiting.png", th=0.82)
+                                    if pos_wait:
+                                        if not state.get("certi_waiting_seen", False):
+                                            dprint(key, "✅ [정상 구동 확인] 'waiting.png' 감지됨! 14.png가 뜰 때까지 대기합니다. (최대 90초)")
+                                        state["certi_waiting_seen"] = True
+                                        state["certi_rec_seen_time"] = 0.0
+                                        state["certi_rec_miss_cnt"] = 0
+                                    else:
+                                        pos_rec, rec_name = None, ""
+                                        for r_fname in ("rec.png", "rec2.png", "rec3.png"):
+                                            pos_rec = find_certi_img(r_fname, th=0.80) or find_certi_img(f"recerti/{r_fname}", th=0.80)
                                             if pos_rec:
-                                                state["certi_rec_miss_cnt"] = 0
-                                                if state.get("certi_rec_seen_time", 0.0) == 0.0:
-                                                    state["certi_rec_seen_time"] = curr_time
-                                                    dprint(key, f"⏳ [{rec_name} 감지] ({pos_rec[0]}, {pos_rec[1]}) 포착! 'waiting.png' 없이 10초간 지속 감지 시 즉시 재인증으로 이동합니다.")
-                                                elif curr_time - state["certi_rec_seen_time"] >= 10.0:
-                                                    dprint(key, f"🚨 [{rec_name} 10초 연속 감지 확정] 'waiting.png' 미출현 상태로 10초간 '{rec_name}'가 유지되어 즉시 바탕화면 이동 후 재인증을 시작합니다!")
-                                                    state["certi_rec_seen_time"] = 0.0
-                                                    clear_movements_only(pico_queues[key])
-                                                    state["certi_from_closed_game"] = True
-                                                    state["target_fsm"] = "CERTI_GOTO_DESKTOP"
-                                                    state["cooldown"] = curr_time + 0.2
-                                                    continue
-                                            else:
-                                                if state.get("certi_rec_seen_time", 0.0) > 0.0:
-                                                    state["certi_rec_miss_cnt"] = state.get("certi_rec_miss_cnt", 0) + 1
-                                                    if state["certi_rec_miss_cnt"] >= 3:
-                                                        dprint(key, "✅ [rec~3 사라짐 확인] 10초 이내에 rec~3 이미지가 화면에서 사라졌으므로 재인증 타이머를 초기화합니다.")
-                                                        state["certi_rec_seen_time"] = 0.0
-                                                        state["certi_rec_miss_cnt"] = 0
+                                                rec_name = r_fname
+                                                break
 
-                                            # rec.png도 없고 waiting.png도 없는 상태로 60초가 경과했을 때 -> 바탕화면 이동 후 12.png(잔류 게임창) 먼저 서치!
-                                            if state.get("certi_delay_seen_time", 0.0) == 0.0 and state.get("certi_rec_seen_time", 0.0) == 0.0 and (curr_time - state.get("certi_launch_time", curr_time) >= 60.0):
-                                                dprint(key, "⚠️ [구동 1분 타임아웃] 60초간 아무 반응이 없습니다! 바탕화면 이동 후 작업표시줄에 '12.png'(미종료 게임창)가 남아있는지 먼저 확인합니다.")
+                                        if pos_rec:
+                                            state["certi_rec_miss_cnt"] = 0
+                                            if state.get("certi_rec_seen_time", 0.0) == 0.0:
+                                                state["certi_rec_seen_time"] = curr_time
+                                                dprint(key, f"⏳ [{rec_name} 감지] ({pos_rec[0]}, {pos_rec[1]}) 1~2초 잔상 여부 판별 중... 8초 연속 유지 시 선인증으로 전환합니다.")
+                                            elif curr_time - state["certi_rec_seen_time"] >= 8.0:
+                                                state["certi_rec_seen_time"] = 0.0
+                                                rec_web_cnt = state.get("certi_rec_web_retry_cnt", 0) + 1
+                                                if rec_web_cnt >= 3:
+                                                    report_alert_to_cc(
+                                                        key, "CERTI_STUCK", "재인증 3회 반복(정지)",
+                                                        f"웹인증 후에도 {rec_name} 8초 유지 {rec_web_cnt}회 반복 ➔ 무한루프 방지 일시정지",
+                                                        force=True
+                                                    )
+                                                    release_central_ip_lock_async(key)
+                                                    state["is_paused"] = True
+                                                    state["target_fsm"] = "IDLE"
+                                                    state["backup_target_fsm"] = "IDLE"
+                                                    dprint(key, f"🛑 [{rec_name} 3회 반복] 웹인증 후에도 인증 요구가 풀리지 않아 일시정지합니다.")
+                                                    continue
+                                                state["certi_rec_web_retry_cnt"] = rec_web_cnt
+                                                dprint(key, f"🚨 [{rec_name} 8초 연속 감지 확정 ({rec_web_cnt}/2회)] 인증 미완료 상태 확정! 즉시 퍼플 직통 웹인증(CERTI_GOTO_DESKTOP)을 시작합니다!")
                                                 clear_movements_only(pico_queues[key])
-                                                pico_queues[key].put({"action": "HOME_MACRO"})
-                                                state["certi_from_closed_game"] = False
-                                                state["certi_12_find_start"] = curr_time + 1.5
-                                                state["target_fsm"] = "CERTI_STEP_12_FIND"
-                                                state["cooldown"] = curr_time + 1.2
+                                                state["certi_from_closed_game"] = True
+                                                state["target_fsm"] = "CERTI_GOTO_DESKTOP"
+                                                state["cooldown"] = curr_time + 0.2
+                                                continue
+                                        else:
+                                            if state.get("certi_rec_seen_time", 0.0) > 0.0:
+                                                state["certi_rec_miss_cnt"] = state.get("certi_rec_miss_cnt", 0) + 1
+                                                if state["certi_rec_miss_cnt"] >= 3:
+                                                    dprint(key, "✅ [rec~3 잔상 소멸] 8초 이내에 사라져 정상 실행으로 계속 대기합니다.")
+                                                    state["certi_rec_seen_time"] = 0.0
+                                                    state["certi_rec_miss_cnt"] = 0
+
+                                    # waiting 미출현 60초 / waiting 출현 후 90초 초과 시 관제 알림 + 자동 복구 진입
+                                    launch_limit_s = 90.0 if state.get("certi_waiting_seen", False) else 60.0
+                                    if (
+                                        state.get("certi_delay_seen_time", 0.0) == 0.0 and
+                                        state.get("certi_rec_seen_time", 0.0) == 0.0 and
+                                        (curr_time - state.get("certi_launch_time", curr_time) >= launch_limit_s)
+                                    ):
+                                        _try_enter_desktop_recover(
+                                            key, state, curr_time, "CERTI_STUCK",
+                                            f"게임 구동 {int(launch_limit_s)}초 타임아웃(waiting:{state.get('certi_waiting_seen', False)})",
+                                            from_certi=True
+                                        )
+                                        continue
                                     state["cooldown"] = curr_time + 0.3
 
                     # 14-0단계(퍼플 꺼짐 예외처리): yse.png(또는 yes.png) 찾아 원클릭 후 waiting.png 감시(타이머 리셋)로 복귀
@@ -10846,10 +11288,16 @@ def ai_commander_worker(target_pc):
                                     pico_queues[key].put({"action": "OPEN_TASKMGR"})
                                     state["cooldown"] = curr_time + 1.2
                             elif elapsed_tm >= 12.0:
-                                dprint(key, "ℹ️ [리니지 프로세스 없음] 12초간 작업관리자에 'lineage.png'가 없습니다(이미 종료됨). 작업관리자를 닫고 1단계 재인증으로 이동합니다.")
                                 pico_queues[key].put({"action": "CLOSE_TASKMGR"})
                                 state["certi_from_closed_game"] = True
-                                state["target_fsm"] = "CERTI_GOTO_DESKTOP"
+                                if state.pop("recerti_after_kill_to_13", False):
+                                    dprint(key, "ℹ️ [리니지 프로세스 없음 ➔ 13.png 실행] 작업관리자를 닫고 13.png부터 재실행합니다.")
+                                    state["certi_13_wait_mode"] = "CLOSED_START"
+                                    state["certi_next_desktop_time"] = 0.0
+                                    state["target_fsm"] = "CERTI_STEP_13_FIND"
+                                else:
+                                    dprint(key, "ℹ️ [리니지 프로세스 없음] 12초간 작업관리자에 'lineage.png'가 없습니다(이미 종료됨). 작업관리자를 닫고 1단계 재인증으로 이동합니다.")
+                                    state["target_fsm"] = "CERTI_GOTO_DESKTOP"
                                 state["cooldown"] = curr_time + 1.0
                             else:
                                 state["cooldown"] = curr_time + 0.25
@@ -10879,10 +11327,16 @@ def ai_commander_worker(target_pc):
                                 if curr_time <= state.get("recerti_lineage_stabilize_until", 0) + 2.0:
                                     state["cooldown"] = curr_time + 0.2
                                 else:
-                                    dprint(key, "ℹ️ [리니지 자동 종료 확인] 4초 대기 후 'lineage.png'가 이미 사라졌습니다! 작업관리자를 닫고 1단계 재인증으로 이동합니다.")
                                     pico_queues[key].put({"action": "CLOSE_TASKMGR"})
                                     state["certi_from_closed_game"] = True
-                                    state["target_fsm"] = "CERTI_GOTO_DESKTOP"
+                                    if state.pop("recerti_after_kill_to_13", False):
+                                        dprint(key, "ℹ️ [리니지 자동 종료 확인 ➔ 13.png 실행] 작업관리자를 닫고 13.png부터 재실행합니다.")
+                                        state["certi_13_wait_mode"] = "CLOSED_START"
+                                        state["certi_next_desktop_time"] = 0.0
+                                        state["target_fsm"] = "CERTI_STEP_13_FIND"
+                                    else:
+                                        dprint(key, "ℹ️ [리니지 자동 종료 확인] 4초 대기 후 'lineage.png'가 이미 사라졌습니다! 작업관리자를 닫고 1단계 재인증으로 이동합니다.")
+                                        state["target_fsm"] = "CERTI_GOTO_DESKTOP"
                                     state["cooldown"] = curr_time + 1.0
                         else:
                             state["cooldown"] = curr_time + 0.2
@@ -10949,9 +11403,15 @@ def ai_commander_worker(target_pc):
                         if pos_12_rem is None:
                             state["recerti_12_gone_streak"] = state.get("recerti_12_gone_streak", 0) + 1
                             if state["recerti_12_gone_streak"] >= 2:
-                                dprint(key, "✅ [12.png 소멸 확인] 작업표시줄에서 리니지 아이콘(12.png)이 완전히 사라졌습니다! 1단계 재인증으로 이동합니다!")
                                 state["certi_from_closed_game"] = True
-                                state["target_fsm"] = "CERTI_GOTO_DESKTOP"
+                                if state.pop("recerti_after_kill_to_13", False):
+                                    dprint(key, "✅ [강종 12.png 소멸 확인 ➔ 13.png 실행] 바탕화면에서 13.png로 게임을 재실행합니다!")
+                                    state["certi_13_wait_mode"] = "CLOSED_START"
+                                    state["certi_next_desktop_time"] = 0.0
+                                    state["target_fsm"] = "CERTI_STEP_13_FIND"
+                                else:
+                                    dprint(key, "✅ [12.png 소멸 확인] 작업표시줄에서 리니지 아이콘(12.png)이 완전히 사라졌습니다! 1단계 재인증으로 이동합니다!")
+                                    state["target_fsm"] = "CERTI_GOTO_DESKTOP"
                                 state["cooldown"] = curr_time + 0.3
                             else:
                                 state["cooldown"] = curr_time + 0.15
@@ -11060,6 +11520,10 @@ def ai_commander_worker(target_pc):
                         state["dungeon_last_map_pos"] = None
                         state["dungeon_global_path"] = []
                         state["certi_last_box"] = None
+                        state["non_ingame_freeze"] = False
+                        state["auto_recover_from_desktop"] = False
+                        state["certi_rec_web_retry_cnt"] = 0
+                        state["ingame_healthy_since"] = curr_time
                         state["was_manual_mode"] = True # 다음 프레임에 인게임 커서 영점 및 HP/MP 버퍼 자동 동기화
                         state["post_certi_poison_fast_until"] = curr_time + 10.0 # 💡 인증 후 재접속 직후 10초간 독 감지 시 딜레이 없이 즉시 해독
 
@@ -12947,6 +13411,8 @@ def ai_commander_worker(target_pc):
             # 🐉 [1단 용머리(dragon.png) 실시간 확인 & 미감지 중 가짜 HP/MP 동결 & 5초 후 채팅창 복구]
             # ====================================================================
             is_dragon_1st_ok = check_dragon_head_1st_stage(img_bgr)
+            if is_dragon_1st_ok:
+                state["non_ingame_freeze"] = False
             raw_hp, raw_mp, raw_poison, raw_curse = get_hp_mp_percent(img_bgr, w, h, HP_Y_START, HP_Y_END)
 
             # 🛡️ 채팅창이 2단/3단으로 올라가 1단 용머리가 안 보이는 동안에는 채팅창 배경을 HP/MP 0%나 독/커스로 오인식하지 않도록 기존 정상 수치를 동결!
@@ -13072,10 +13538,22 @@ def ai_commander_worker(target_pc):
                 elif is_drg_exception or is_dragon_1st_ok:
                     state["dragon_missing_start"] = 0.0
                 else:
+                    # 튕김/바탕화면 상태(non_ingame_freeze)에서는 사냥·랜덤클릭·F1/Ctrl+M 2차 피해를 막기 위해 즉시 입력 동결
+                    if state.get("non_ingame_freeze", False) and not is_in_town_or_death:
+                        state["dragon_missing_start"] = 0.0
+                        if DEBUG_MODE and debug_img is not None:
+                            cv2.putText(debug_img, "[ NON-INGAME FREEZE : WAIT RECOVER ]", (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+                            try:
+                                if debug_queues[key].full(): debug_queues[key].get_nowait()
+                                debug_queues[key].put_nowait(debug_img)
+                            except Exception: pass
+                        time.sleep(0.05)
+                        continue
+
                     if state.get("dragon_missing_start", 0.0) == 0.0:
                         state["dragon_missing_start"] = curr_time
-                    elif curr_time - state.get("dragon_missing_start", curr_time) >= 5.0:
-                        dprint(key, "🚨 [용머리 5초 미감지 ➔ 채팅창 복구 발동] 1단 용머리가 5초간 보이지 않습니다! 채팅창 축소(chatup.png) 모드로 진입합니다!")
+                    elif curr_time - state.get("dragon_missing_start", curr_time) >= 5.0 and (find_chatup_in_roi(img_bgr, th=0.75) is not None):
+                        dprint(key, "🚨 [용머리 5초 미감지 + chatup 확인 ➔ 채팅창 복구 발동] 채팅창 축소(chatup.png) 모드로 진입합니다!")
                         state["dragon_missing_start"] = 0.0
                         state["abort_macro"] = True
                         with pico_queues[key].mutex:
@@ -19485,7 +19963,7 @@ def ai_commander_worker(target_pc):
                 fsm_for_map_fail = str(state.get("target_fsm", ""))
                 is_map_fail_safe = fsm_for_map_fail.startswith("TOWN_MAINT") or fsm_for_map_fail.startswith("WEAPON_REPAIR") or fsm_for_map_fail in ["EMERGENCY_TELEPORT_VERIFY", "SHUTDOWN_WAIT"] or fsm_for_map_fail.startswith("DEATH") or fsm_for_map_fail.startswith("HK_HEAL") or fsm_for_map_fail.startswith("BUFFING")
 
-                if state.get("dungeon_map_pos") is None and minimap_bgr is not None and not is_map_fail_safe:
+                if state.get("dungeon_map_pos") is None and minimap_bgr is not None and not is_map_fail_safe and is_dragon_1st_ok and not state.get("non_ingame_freeze", False):
 
                     if curr_time - state.get("last_map_fail_save", 0) > 3.0:
                         save_dir = "failed_maps"
@@ -21674,7 +22152,7 @@ def ai_commander_worker(target_pc):
 
                             is_doing_emergency_buff = state.get("is_combat_emergency_buff", False)
 
-                            if not is_doing_emergency_buff and not fsm_for_f1.startswith("INV_CLEAN") and not fsm_for_f1.startswith("HK_HEAL_") and curr_time > state.get("inv_close_grace_time", 0):
+                            if is_dragon_1st_ok and not state.get("non_ingame_freeze", False) and not is_doing_emergency_buff and not fsm_for_f1.startswith("INV_CLEAN") and not fsm_for_f1.startswith("HK_HEAL_") and curr_time > state.get("inv_close_grace_time", 0):
                                 dprint(key, f"🚨 [워치독] 사냥 중 F1 페이지 이탈 감지! (발견된 아이콘: {found_anchor_count}개) 즉각 F1 키를 눌러 복구합니다.")
                                 pico_queues[key].put({"action": "HOLD_KEY", "keycode": KEY_F1, "duration": g_val(0.08, 0.15)})
                                 state["cooldown"] = max(state.get("cooldown", 0), curr_time + 0.3)
@@ -32884,6 +33362,11 @@ def toggle_individual_hunt(key):
         state["is_active_standby"] = False
         state["designated_base_node"] = None
         state["is_combat_emergency_buff"] = False
+        state["non_ingame_freeze"] = False
+        state["auto_recover_from_desktop"] = False
+        state["desktop_recover_fail_times"] = []
+        state["certi_rec_web_retry_cnt"] = 0
+        state["ingame_healthy_since"] = 0.0
 
         # 💡 자동사냥 버튼을 다시 켤 때 미니맵 파티 확인 전 오발동 방지 및 파티 초대 락아웃/강등 초기화
         state["in_ingame_party"] = False
