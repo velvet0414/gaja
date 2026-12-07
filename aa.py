@@ -36275,16 +36275,27 @@ for i, pc in enumerate(MINI_PCS):
             send_keyboard_key(p_serial, p_lock, 130, 0, is_manual=False)
             time.sleep(1.0)
 
-            # 4) 엣지 종료 ➔ HKLM 프록시 정책 등록 ➔ 엣지 기본브라우저 설정창 오픈 ➔ cmd 종료
-            cmd_line = (
-                f'taskkill /f /im msedge.exe & '
-                f'reg add hklm\\software\\policies\\microsoft\\edge /v ProxySettings /t reg_sz '
-                f'/d "{{\\"ProxyMode\\":\\"fixed_servers\\",\\"ProxyServer\\":\\"{host_ip}:{my_port}\\"}}" /f & '
-                f'start msedge edge://settings/defaultBrowser & exit'
+            # 4) 엣지 종료 ➔ HKLM 프록시 + 시작부스트/백그라운드 OFF + 종료 시 쿠키·캐시 자동삭제 정책 일괄 등록
+            # (set k=... 를 별도 줄로 먼저 실행해 cmd 변수 확장 오류를 방지하고, reg add는 &&로 묶어 실패 시 cmd 창이 닫히지 않게 유지)
+            _safe_type("taskkill /f /im msedge.exe")
+            _tap(176, hold=0.06, wait=0.45)
+
+            _safe_type("set k=hklm\\software\\policies\\microsoft\\edge")
+            _tap(176, hold=0.06, wait=0.25)
+
+            reg_cmds = (
+                f'reg add %k% /v ProxySettings /t reg_sz /d "{{\\"ProxyMode\\":\\"fixed_servers\\",\\"ProxyServer\\":\\"{host_ip}:{my_port}\\"}}" /f'
+                f'&&reg add %k% /v StartupBoostEnabled /t reg_dword /d 0 /f'
+                f'&&reg add %k% /v BackgroundModeEnabled /t reg_dword /d 0 /f'
+                f'&&reg add %k% /v SyncDisabled /t reg_dword /d 1 /f'
+                f'&&reg add %k% /v DefaultCookiesSetting /t reg_dword /d 4 /f'
+                f'&&reg add %k%\\ClearBrowsingDataOnExitList /v 1 /t reg_sz /d cookies_and_other_site_data /f'
+                f'&&reg add %k%\\ClearBrowsingDataOnExitList /v 2 /t reg_sz /d cached_images_and_files /f'
+                f'&&start msedge edge://policy edge://settings/defaultBrowser&&exit'
             )
-            _safe_type(cmd_line)
+            _safe_type(reg_cmds)
             _tap(176, hold=0.07, wait=0.5)
-            print(f"✅ [{target_key}] 엣지 프록시({host_ip}:{my_port}) 등록 및 기본 브라우저 설정창 오픈 완료!")
+            print(f"✅ [{target_key}] 엣지 프록시({host_ip}:{my_port}) + 종료 시 쿠키·캐시 자동삭제 정책 등록 완료! (edge://policy 상태 확인)")
 
         threading.Thread(target=_worker, daemon=True).start()
 
