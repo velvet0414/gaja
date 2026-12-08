@@ -760,7 +760,8 @@ def detect_non_ingame_evidence(img_bgr, include_taskbar_12=True):
         ("rec.png", ["qq/certi/rec.png", "qq/certi/recerti/rec.png"], 0.80, None),
         ("rec2.png", ["qq/certi/rec2.png", "qq/certi/recerti/rec2.png"], 0.80, None),
         ("rec3.png", ["qq/certi/rec3.png", "qq/certi/recerti/rec3.png"], 0.80, None),
-        ("purple_bar.png", ["qq/certi/purple_bar.png"], 0.80, (0, 550, 800, 600)),
+        ("purple_bar.png", ["qq/certi/purple_bar.png"], 0.80, (0, 0, 800, 550)),
+        ("gameon.png", ["qq/certi/gameon.png"], 0.85, None),
     ]
     if include_taskbar_12:
         cand_list.append(("12.png", ["qq/certi/12.png"], 0.82, (0, 550, 800, 600)))
@@ -803,8 +804,13 @@ def detect_non_ingame_evidence(img_bgr, include_taskbar_12=True):
                 res = cv2.matchTemplate(search_area, tmpl, cv2.TM_CCORR_NORMED, mask=cv2.merge([mask] * 3))
             else:
                 res = cv2.matchTemplate(search_area, tmpl, cv2.TM_CCOEFF_NORMED)
-            _, max_v, _, _ = cv2.minMaxLoc(res)
+            _, max_v, _, max_loc = cv2.minMaxLoc(res)
             if not (np.isnan(max_v) or np.isinf(max_v)) and max_v >= th:
+                if label == "gameon.png":
+                    mx, my = max_loc
+                    patch_go = search_area[my:my + tmpl.shape[0], mx:mx + tmpl.shape[1]]
+                    if patch_go.size == 0 or float(np.mean(cv2.cvtColor(patch_go, cv2.COLOR_BGR2HSV)[:, :, 1])) < 45.0:
+                        continue
                 return label
         except Exception:
             continue
@@ -7138,19 +7144,96 @@ def pico_worker_thread(key):
                     web_sleep(0.60, 0.85)
 
             elif action == "CLOSE_TAB":
-                # 크롬 창 전체 완전 종료 (Ctrl + Shift + W)
-                send_keyboard_key(p_serial, p_lock, 128, 1) # Ctrl DOWN
+                # 보조키 초기화 ➔ (필요 시 ESC) ➔ Ctrl+L(캡차 포커스 탈출) ➔ Ctrl+Shift+W(창 전체 종료)
+                reset_hw_key_states(p_serial)
+                for mod_k in (128, 129, 130, 131):
+                    send_keyboard_key(p_serial, p_lock, mod_k, 0, is_manual=True)
+                h_sleep(0.05, 0.08)
+
+                if cmd.get("press_esc", False):
+                    send_keyboard_key(p_serial, p_lock, 177, 1, is_manual=True)
+                    h_sleep(0.05, 0.08)
+                    send_keyboard_key(p_serial, p_lock, 177, 0, is_manual=True)
+                    h_sleep(0.10, 0.15)
+
+                send_keyboard_key(p_serial, p_lock, 128, 1, is_manual=True) # Ctrl DOWN
+                h_sleep(0.04, 0.07)
+                send_keyboard_key(p_serial, p_lock, 108, 1, is_manual=True) # 'l' DOWN
+                h_sleep(0.05, 0.08)
+                send_keyboard_key(p_serial, p_lock, 108, 0, is_manual=True) # 'l' UP
+                h_sleep(0.04, 0.07)
+                send_keyboard_key(p_serial, p_lock, 128, 0, is_manual=True) # Ctrl UP
+                h_sleep(0.12, 0.18)
+
+                send_keyboard_key(p_serial, p_lock, 128, 1, is_manual=True) # Ctrl DOWN
                 h_sleep(0.04, 0.08)
-                send_keyboard_key(p_serial, p_lock, 129, 1) # Shift DOWN
+                send_keyboard_key(p_serial, p_lock, 129, 1, is_manual=True) # Shift DOWN
                 h_sleep(0.04, 0.08)
-                send_keyboard_key(p_serial, p_lock, 119, 1) # 'w' DOWN
+                send_keyboard_key(p_serial, p_lock, 119, 1, is_manual=True) # 'w' DOWN
                 h_sleep(0.06, 0.10)
-                send_keyboard_key(p_serial, p_lock, 119, 0) # 'w' UP
+                send_keyboard_key(p_serial, p_lock, 119, 0, is_manual=True) # 'w' UP
                 h_sleep(0.04, 0.08)
-                send_keyboard_key(p_serial, p_lock, 129, 0) # Shift UP
+                send_keyboard_key(p_serial, p_lock, 129, 0, is_manual=True) # Shift UP
                 h_sleep(0.04, 0.08)
-                send_keyboard_key(p_serial, p_lock, 128, 0) # Ctrl UP
-                h_sleep(0.60, 0.85) # 크롬 프로세스가 완전히 죽을 때까지 넉넉히 대기
+                send_keyboard_key(p_serial, p_lock, 128, 0, is_manual=True) # Ctrl UP
+                h_sleep(0.65, 0.90)
+
+            elif action == "KILL_EDGE":
+                # Win+R ➔ taskkill로 엣지(msedge.exe)만 정리 (한글 입력기 상태 자동 복구 포함)
+                is_force_kill = bool(cmd.get("force", False))
+                kill_cmd_str = "taskkill /f /im msedge.exe" if is_force_kill else "taskkill /im msedge.exe"
+
+                def _k_sleep(a, b):
+                    t_end = time.perf_counter() + g_val(a, b)
+                    while time.perf_counter() < t_end:
+                        if active_manual_target == key or ai_states[key].get("abort_macro", False):
+                            return
+                        time.sleep(0.002)
+
+                def _k_tap(kc):
+                    send_keyboard_key(p_serial, p_lock, kc, 1, is_manual=True)
+                    _k_sleep(0.045, 0.065)
+                    send_keyboard_key(p_serial, p_lock, kc, 0, is_manual=True)
+                    _k_sleep(0.040, 0.060)
+
+                reset_hw_key_states(p_serial)
+                for mod_k in (128, 129, 130, 131):
+                    send_keyboard_key(p_serial, p_lock, mod_k, 0, is_manual=True)
+                _k_sleep(0.05, 0.08)
+
+                send_keyboard_key(p_serial, p_lock, 131, 1, is_manual=True)
+                _k_sleep(0.05, 0.08)
+                _k_tap(114) # 'r'
+                send_keyboard_key(p_serial, p_lock, 131, 0, is_manual=True)
+                _k_sleep(0.65, 0.85)
+
+                _k_tap(178) # Backspace
+                for ch_k in kill_cmd_str:
+                    if active_manual_target == key or ai_states[key].get("abort_macro", False):
+                        break
+                    _k_tap(ord(ch_k))
+                _k_tap(176) # Enter
+                _k_sleep(0.80, 1.00)
+
+                # 한글('가') 상태여서 실행창 오류 팝업이 떴을 경우 영문 전환 후 1회 재실행
+                scr_k = latest_frames.get(key)
+                if scr_k is not None:
+                    try:
+                        run_roi_k = cv2.cvtColor(scr_k[420:550, 20:350], cv2.COLOR_BGR2GRAY)
+                        if float(np.mean(run_roi_k)) > 170.0:
+                            _k_tap(32)  # Space (오류 팝업 닫기)
+                            _k_sleep(0.25, 0.35)
+                            _k_tap(178) # Backspace
+                            _k_tap(234) # 한/영 전환
+                            _k_sleep(0.20, 0.30)
+                            for ch_k in kill_cmd_str:
+                                if active_manual_target == key or ai_states[key].get("abort_macro", False):
+                                    break
+                                _k_tap(ord(ch_k))
+                            _k_tap(176) # Enter
+                            _k_sleep(0.75, 0.95)
+                    except Exception:
+                        pass
 
             elif action == "OPEN_MINIMAP":
                 # 인게임 접속 후 미니맵 켜기 (Ctrl + M) 및 F1 탭 정렬
@@ -8962,13 +9045,38 @@ def ai_commander_worker(target_pc):
                             return pos
                     return None
 
+                # 🔎 퍼플 '게임 실행' 활성화 버튼(gameon.png) 정밀 감지 (비활성 회색 버튼 오탐 방지용 채도 검증 포함)
+                def find_gameon_active(th=0.85):
+                    prev_box_g = state.get("certi_last_box")
+                    pos_g = find_certi_img("gameon.png", th=th)
+                    if not pos_g:
+                        return None
+                    box_g = state.get("certi_last_box")
+                    if box_g and box_g[4] == "gameon.png":
+                        gx, gy, gw, gh = box_g[0], box_g[1], box_g[2], box_g[3]
+                        patch_g = img_bgr[max(0, gy):min(h, gy + gh), max(0, gx):min(w, gx + gw)]
+                        if patch_g.size > 0 and float(np.mean(cv2.cvtColor(patch_g, cv2.COLOR_BGR2HSV)[:, :, 1])) >= 45.0:
+                            return pos_g
+                    state["certi_last_box"] = prev_box_g
+                    return None
+
+                # 🧹 엣지 완전 종료 검증 게이트 진입 헬퍼 (다중 탭 누적 및 세션 꼬임 원천 차단)
+                def start_edge_close_and_goto(next_fsm, after_close_home=False, desc="엣지 종료"):
+                    state["certi_edge_close_next_fsm"] = next_fsm
+                    state["certi_edge_close_home"] = bool(after_close_home)
+                    state["certi_edge_close_try"] = 0
+                    state["certi_edge_close_start"] = curr_time
+                    state["certi_edge_close_desc"] = desc
+                    pico_queues[key].put({"action": "CLOSE_TAB", "press_esc": False})
+                    state["target_fsm"] = "CERTI_WAIT_EDGE_CLOSE"
+                    state["cooldown"] = curr_time + 1.0
+
                 # 🚫 구글 리캡차 임시 차단('나중에 다시 시도해 주세요' -> qq/certi/cap_block.png) 감지 시 즉시 다음 IP 교체
                 def check_and_handle_captcha_block():
                     pos_blk = find_certi_img("cap_block.png", th=0.80, roi_rect=(240, 90, 550, 290))
                     if not pos_blk:
                         return False
                     release_central_ip_lock_async(key)
-                    pico_queues[key].put({"action": "CLOSE_TAB"})
                     my_num_b = get_my_central_num()
                     prev_c_b = str(state.get("certi_curr_central") or my_num_b).strip()
                     state["certi_web_used_central"] = None
@@ -8978,8 +9086,8 @@ def ai_commander_worker(target_pc):
                     state["captcha_fade_sub_round"] = 0
 
                     if prev_c_b == "VPN":
-                        dprint(key, "🚫 [구글 캡차 차단 감지] '나중에 다시 시도해 주세요' 포착! 모바일/VPN IP를 즉시 교체합니다.")
-                        state["target_fsm"] = "CERTI_REQ_VPN_ROTATE"
+                        dprint(key, "🚫 [구글 캡차 차단 감지] '나중에 다시 시도해 주세요' 포착! 엣지 완전 종료 후 모바일/VPN IP를 교체합니다.")
+                        next_blk_fsm = "CERTI_REQ_VPN_ROTATE"
                     else:
                         failed_set_b = state.setdefault("certi_failed_centrals", set())
                         failed_set_b.add(prev_c_b)
@@ -9002,10 +9110,10 @@ def ai_commander_worker(target_pc):
                             state["certi_curr_central"] = next_c_b
                             state["certi_use_sub"] = (next_c_b != my_num_b)
                             CURRENT_PROXY_TARGET_NUM[key] = next_c_b
-                            dprint(key, f"🚫 [구글 캡차 차단 감지] [{prev_c_b}번 ➔ {next_c_b}번 중앙컴] 크롬을 닫고 다음 IP로 즉시 교체합니다!")
+                            dprint(key, f"🚫 [구글 캡차 차단 감지] [{prev_c_b}번 ➔ {next_c_b}번 중앙컴] 엣지 완전 종료 후 다음 IP로 교체합니다!")
                         state["certi_ip_lock_log_time"] = 0.0
-                        state["target_fsm"] = "CERTI_WAIT_IP_LOCK"
-                    state["cooldown"] = curr_time + 1.2
+                        next_blk_fsm = "CERTI_WAIT_IP_LOCK"
+                    start_edge_close_and_goto(next_blk_fsm, after_close_home=False, desc="캡차 차단 엣지 종료")
                     return True
 
                 # 🔎 qq/certi/recerti/ 폴더 내 re1.png ~ re10.png (재인증/오류 이미지) 통합 스캔 헬퍼 함수
@@ -9058,7 +9166,7 @@ def ai_commander_worker(target_pc):
                         state["cooldown"] = curr_time + g_val(1.2, 1.6)
 
                 # 🎯 목표 좌표로 마우스 이동 예약 (인게임 팝업 단계 외에는 무조건 윈도우 커서만 정밀 추적)
-                def start_certi_move_and_action(tx, ty, next_fsm, double=False, type_text=None, press_enter=False, use_jitter=True, post_wait=0.5, desc=""):
+                def start_certi_move_and_action(tx, ty, next_fsm, double=False, type_text=None, press_enter=False, use_jitter=True, post_wait=0.5, desc="", park_after_click=False):
                     ingame_fsms = {
                         "CERTI_FIND_OK2_FIRST", "CERTI_FIND_QUIT", "CERTI_STEP_17_FIND", "CERTI_RECERTI_OK_FIND"
                     }
@@ -9104,6 +9212,7 @@ def ai_commander_worker(target_pc):
                     state["certi_post_wait"] = post_wait
                     state["certi_next_fsm"] = next_fsm
                     state["certi_action_desc"] = desc
+                    state["certi_park_after_click"] = bool(park_after_click)
                     state["certi_corr_cnt"] = 0
                     state["certi_ack_timeout"] = curr_time + dur + 1.5
 
@@ -9144,7 +9253,6 @@ def ai_commander_worker(target_pc):
                     state["certi_web_last_fsm"] = current_fsm
                     state["certi_web_step_start"] = curr_time
                 elif curr_time - state.get("certi_web_step_start", curr_time) >= step_limit_sec:
-                    pico_queues[key].put({"action": "CLOSE_TAB"})
                     release_central_ip_lock_async(key)
                     next_timeout_fsm = "CERTI_WAIT_IP_LOCK"
 
@@ -9200,8 +9308,7 @@ def ai_commander_worker(target_pc):
                     state["certi_web_last_fsm"] = None
                     state["certi_web_step_start"] = curr_time
                     state["certi_last_box"] = None
-                    state["target_fsm"] = next_timeout_fsm
-                    state["cooldown"] = curr_time + 1.2
+                    start_edge_close_and_goto(next_timeout_fsm, after_close_home=False, desc=f"웹 타임아웃({current_fsm}) 엣지 종료")
                     continue
 
                 # 🔄 [14단계 이후 클릭 미스 5초 역추적 워치독]
@@ -9557,6 +9664,10 @@ def ai_commander_worker(target_pc):
                             elif find_certi_img("rec.png", th=0.80) or find_certi_img("recerti/rec.png", th=0.80):
                                 state["certi_fallback_chrome"] = False
                                 resume_fsm, resume_desc = "CERTI_WAIT_IP_LOCK", "퍼플 인증 말풍선(rec.png)"
+                            elif find_gameon_active(th=0.85):
+                                state["certi_fallback_chrome"] = False
+                                state["certi_gameon_seen_time"] = curr_time - 1.0
+                                resume_fsm, resume_desc = "CERTI_PURPLE_BUBBLE_FIND", "퍼플 게임실행 활성화(gameon.png)"
 
                         # 3) 단계가 확정되었을 때의 후속 처리
                         if resume_fsm is not None:
@@ -9789,14 +9900,17 @@ def ai_commander_worker(target_pc):
                                     c_ip = CENTRAL_TAILSCALE_MAP.get(target_c, "")
                                     label_c = "미꾸라지VPN" if target_c == "VPN" else f"{target_c}번 중앙컴"
                                 dprint(key, f"🔒 [IP 순차 승인 완료] [{label_c}({c_ip})] 프록시 IP 사용권 획득! 'sub.png' 시크릿 인증을 시작합니다.")
-                            if state.get("certi_fallback_chrome", False):
-                                state["target_fsm"] = "CERTI_STEP_1_FIND"
-                            else:
-                                state["certi_purple_find_start"] = curr_time
-                                state["certi_purple_bar_clicks"] = 0
-                                state["certi_purple_bar_next_t"] = curr_time + 3.0
-                                state["certi_purple_cursor_evaded"] = False
-                                state["target_fsm"] = "CERTI_PURPLE_BUBBLE_FIND"
+                            # if state.get("certi_fallback_chrome", False):
+                            #     state["target_fsm"] = "CERTI_STEP_1_FIND"
+                            # else:
+                            state["certi_fallback_chrome"] = False
+                            state["certi_purple_find_start"] = curr_time
+                            state["certi_purple_bar_clicks"] = 0
+                            state["certi_purple_bar_next_t"] = curr_time + 1.5
+                            state["certi_purple_home_next_t"] = 0.0
+                            state["certi_purple_cursor_evaded"] = False
+                            state["certi_gameon_seen_time"] = 0.0
+                            state["target_fsm"] = "CERTI_PURPLE_BUBBLE_FIND"
                             state["cooldown"] = curr_time + 0.1
                         else:
                             if target_c == "VPN":
@@ -9950,6 +10064,15 @@ def ai_commander_worker(target_pc):
                                     pico_queues[key].put({"action": "TYPE_STRING", "text": t_text, "clear_first": True, "press_enter": p_enter, "allow_typo": False})
                                     dprint(key, f"⌨️ [{desc_str}] 클릭 및 커서 치우기 완료 ➔ 정밀 타이핑{'+엔터' if p_enter else ''} 전송 완료!")
                                 else:
+                                    if state.pop("certi_park_after_click", False):
+                                        park_cx = int(round(g_val(660, 730)))
+                                        park_cy = int(round(g_val(180, 250)))
+                                        dur_pk = apply_human_variance(0.08 + 0.03 * math.log2((math.hypot(park_cx - tx, park_cy - ty) / 20.0) + 1.0))
+                                        deltas_pk = generate_human_deltas(park_cx - tx, park_cy - ty, duration=dur_pk, behavior="CERTI", key=key)
+                                        if deltas_pk:
+                                            pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": deltas_pk})
+                                        state["cursor_pos"] = [park_cx, park_cy]
+                                        state["real_cursor_pos"] = [park_cx, park_cy]
                                     dprint(key, f"✅ [{desc_str}] 커서 안착 및 클릭{'(더블)' if is_dbl else ''} 명령 전송 완료! ➔ 다음: {next_fsm_val}")
 
                                 state["target_fsm"] = next_fsm_val
@@ -9957,10 +10080,84 @@ def ai_commander_worker(target_pc):
                         else:
                             state["cooldown"] = curr_time + 0.03
 
-                    # 0-2단계(메인): 퍼플 말풍선(rec.png) 감지 ➔ 아래 10px 클릭으로 엣지 직통 진입 (미감지 시 purple_bar.png 호출 ➔ 12초 실패 시 sub.png 백업)
+                    # 🧹 엣지 완전 종료 검증 단계 (닫힘 확인 전까지 퍼플 재클릭 금지 ➔ 다중 탭 꼬임 원천 차단)
+                    elif current_fsm == "CERTI_WAIT_EDGE_CLOSE":
+                        next_after_close = state.get("certi_edge_close_next_fsm", "CERTI_WAIT_IP_LOCK")
+                        need_home_after = state.get("certi_edge_close_home", False)
+                        close_desc = state.get("certi_edge_close_desc", "엣지 종료")
+                        close_try = state.get("certi_edge_close_try", 0)
+                        elapsed_close = curr_time - state.get("certi_edge_close_start", curr_time)
+
+                        has_web_still = bool(
+                            find_certi_img("fail.png", th=0.80) or
+                            find_certi_img("cap_block.png", th=0.80, roi_rect=(240, 90, 550, 290)) or
+                            find_certi_img("suc.png", th=0.80) or
+                            find_certi_img("9.png", th=0.80) or
+                            find_certi_img("10.png", th=0.80) or
+                            find_certi_img("8.png", th=0.80) or
+                            find_certi_img("7.png", th=0.80) or
+                            find_certi_img("5.png", th=0.80) or
+                            find_certi_img("3.png", th=0.80) or
+                            find_certi_img("2.png", th=0.80) or
+                            find_any_captcha_img(th=0.75)
+                        )
+                        has_behind_screen = bool(
+                            find_certi_img("rec.png", th=0.80) or
+                            find_certi_img("recerti/rec.png", th=0.80) or
+                            find_gameon_active(th=0.85) or
+                            find_certi_img("purple_bar.png", th=0.80, roi_rect=(0, 0, 800, 550)) or
+                            find_certi_img("13.png", th=0.80)
+                        )
+
+                        if (not has_web_still) and has_behind_screen:
+                            dprint(key, f"✅ [{close_desc} 완료] 엣지 완전 종료 확인! 다음 단계({next_after_close})로 진행합니다.")
+                            if next_after_close == "CERTI_STEP_12_FIND":
+                                state["certi_12_find_start"] = curr_time + 1.0
+                            elif next_after_close == "CERTI_STEP_13_FIND":
+                                state["certi_next_desktop_time"] = curr_time + 2.5
+                            if need_home_after:
+                                pico_queues[key].put({"action": "HOME_MACRO"})
+                                state["cooldown"] = curr_time + 1.2
+                            else:
+                                state["cooldown"] = curr_time + 0.25
+                            state["target_fsm"] = next_after_close
+                        elif close_try == 0 and elapsed_close >= 1.5:
+                            state["certi_edge_close_try"] = 1
+                            dprint(key, f"🔄 [{close_desc} 2차 시도] 엣지가 아직 닫히지 않아 ESC ➔ Ctrl+L ➔ Ctrl+Shift+W를 재전송합니다.")
+                            pico_queues[key].put({"action": "CLOSE_TAB", "press_esc": True})
+                            state["cooldown"] = curr_time + 1.4
+                        elif close_try == 1 and elapsed_close >= 3.2:
+                            state["certi_edge_close_try"] = 2
+                            dprint(key, f"🛠️ [{close_desc} 3차 정상종료] 단축키 미반응 ➔ taskkill /im msedge.exe로 엣지를 종료합니다.")
+                            pico_queues[key].put({"action": "KILL_EDGE", "force": False})
+                            state["cooldown"] = curr_time + 2.5
+                        elif close_try == 2 and elapsed_close >= 6.2:
+                            state["certi_edge_close_try"] = 3
+                            dprint(key, f"💀 [{close_desc} 4차 강제종료] 엣지 프로세스 잔류 ➔ taskkill /f /im msedge.exe로 강제 종료합니다.")
+                            pico_queues[key].put({"action": "KILL_EDGE", "force": True})
+                            state["cooldown"] = curr_time + 2.5
+                        elif elapsed_close >= 9.2:
+                            dprint(key, f"⚠️ [{close_desc} 타임아웃] 9초 경과하여 다음 단계({next_after_close})로 강제 진행합니다.")
+                            if next_after_close == "CERTI_STEP_12_FIND":
+                                state["certi_12_find_start"] = curr_time + 1.0
+                            elif next_after_close == "CERTI_STEP_13_FIND":
+                                state["certi_next_desktop_time"] = curr_time + 2.5
+                            if need_home_after:
+                                pico_queues[key].put({"action": "HOME_MACRO"})
+                                state["cooldown"] = curr_time + 1.2
+                            else:
+                                state["cooldown"] = curr_time + 0.3
+                            state["target_fsm"] = next_after_close
+                        else:
+                            state["cooldown"] = curr_time + 0.2
+
+                    # 0-2단계(메인): 퍼플 말풍선(rec.png) 감지 ➔ 아래 10px 클릭으로 엣지 직통 진입
+                    # - gameon.png(게임실행 활성화) 1.5초 유지 시 인증 불필요 확정 ➔ 바탕화면 13.png 실행으로 직행
+                    # - 미감지 시 바탕화면 purple_bar.png 더블클릭으로 퍼플 창 호출 (sub.png 전환은 주석 처리)
                     elif current_fsm == "CERTI_PURPLE_BUBBLE_FIND":
                         pos_rec = find_certi_img("rec.png", th=0.80) or find_certi_img("recerti/rec.png", th=0.80)
                         if pos_rec:
+                            state["certi_gameon_seen_time"] = 0.0
                             my_num_p = get_my_central_num()
                             t_num_p = str(state.get("certi_curr_central") or CURRENT_PROXY_TARGET_NUM.get(key) or my_num_p).strip()
                             CURRENT_PROXY_TARGET_NUM[key] = t_num_p
@@ -9971,52 +10168,82 @@ def ai_commander_worker(target_pc):
                             click_x = pos_rec[0]
                             click_y = min(h - 5, pos_rec[1] + 10)
                             label_p = f"본인({my_num_p}번)" if t_num_p == my_num_p else ("모바일/VPN" if t_num_p == "VPN" else f"{t_num_p}번 중앙컴")
-                            dprint(key, f"🟣 [퍼플 직통 인증] 'rec.png' 발견({pos_rec[0]}, {pos_rec[1]}) ➔ Y+10({click_x}, {click_y}) 클릭! [{label_p}] 회선 엣지 인증을 시작합니다.")
+                            dprint(key, f"🟣 [퍼플 직통 인증] 'rec.png' 발견({pos_rec[0]}, {pos_rec[1]}) ➔ Y+10({click_x}, {click_y}) 클릭 후 커서 회피! [{label_p}] 회선 엣지 인증을 시작합니다.")
                             start_certi_move_and_action(
                                 click_x, click_y,
                                 next_fsm="CERTI_STEP_8_BRANCH",
                                 double=False,
                                 use_jitter=False,
                                 post_wait=1.5,
-                                desc="퍼플 말풍선(rec.png+10px) 클릭"
+                                desc="퍼플 말풍선(rec.png+10px) 클릭",
+                                park_after_click=True
                             )
                         else:
-                            elapsed_pb = curr_time - state.get("certi_purple_find_start", curr_time)
-                            if elapsed_pb >= 12.0:
-                                dprint(key, "⚠️ [퍼플 말풍선 12초 미감지 ➔ 크롬 백업 전환] 'rec.png' 미발견으로 기존 'sub.png' 크롬 인증으로 전환합니다.")
-                                state["certi_fallback_chrome"] = True
-                                state["certi_from_purple_bubble"] = False
-                                state["certi_1_next_desktop_time"] = 0.0
-                                pico_queues[key].put({"action": "HOME_MACRO"})
-                                state["target_fsm"] = "CERTI_STEP_1_FIND"
-                                state["cooldown"] = curr_time + 1.0
-                            elif elapsed_pb >= 5.5 and not state.get("certi_purple_cursor_evaded", False):
-                                cur_cx_p, cur_cy_p = state.get("cursor_pos", [400, 300])
-                                evade_tx_p, evade_ty_p = int(round(g_val(560, 650))), int(round(g_val(260, 340)))
-                                dur_ev_p = apply_human_variance(0.10 + 0.035 * math.log2((math.hypot(evade_tx_p - cur_cx_p, evade_ty_p - cur_cy_p) / 20.0) + 1.0))
-                                pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": generate_human_deltas(evade_tx_p - cur_cx_p, evade_ty_p - cur_cy_p, duration=dur_ev_p, behavior="CERTI", key=key)})
-                                state["cursor_pos"] = [evade_tx_p, evade_ty_p]
-                                state["certi_purple_cursor_evaded"] = True
-                                state["cooldown"] = curr_time + dur_ev_p + 0.3
-                                dprint(key, "👀 [퍼플 말풍선 가림 방지] 커서를 옆으로 치운 뒤 'rec.png'를 다시 스캔합니다.")
-                            elif curr_time >= state.get("certi_purple_bar_next_t", 0) and state.get("certi_purple_bar_clicks", 0) < 2:
-                                pos_pbar = find_certi_img("purple_bar.png", th=0.80, roi_rect=(0, 550, 800, 600))
-                                state["certi_purple_bar_next_t"] = curr_time + 4.0
-                                if pos_pbar:
-                                    state["certi_purple_bar_clicks"] = state.get("certi_purple_bar_clicks", 0) + 1
-                                    dprint(key, f"🟣 [퍼플 창 호출 ({state['certi_purple_bar_clicks']}/2)] 작업표시줄 'purple_bar.png'({pos_pbar[0]}, {pos_pbar[1]}) 클릭!")
-                                    start_certi_move_and_action(
-                                        pos_pbar[0], pos_pbar[1],
-                                        next_fsm="CERTI_PURPLE_BUBBLE_FIND",
-                                        double=False,
-                                        use_jitter=False,
-                                        post_wait=1.2,
-                                        desc="작업표시줄 purple_bar.png 클릭"
-                                    )
-                                else:
+                            pos_gameon = find_gameon_active(th=0.85)
+                            if pos_gameon:
+                                if state.get("certi_gameon_seen_time", 0.0) == 0.0:
+                                    state["certi_gameon_seen_time"] = curr_time
+                                    dprint(key, f"🟢 [게임실행 버튼 활성화 감지] 'gameon.png'({pos_gameon[0]}, {pos_gameon[1]}) 포착! 1.5초 유지 시 인증 생략 후 13.png 실행으로 직행합니다.")
                                     state["cooldown"] = curr_time + 0.25
+                                elif curr_time - state["certi_gameon_seen_time"] >= 1.5:
+                                    state["certi_gameon_seen_time"] = 0.0
+                                    release_central_ip_lock_async(key)
+                                    state["certi_from_purple_bubble"] = False
+                                    state["certi_purple_reclick_cnt"] = 0
+                                    state["certi_web_used_central"] = None
+                                    state["certi_from_closed_game"] = True
+                                    state["certi_13_wait_mode"] = "CLOSED_START"
+                                    state["certi_next_desktop_time"] = curr_time + 2.5
+                                    pico_queues[key].put({"action": "HOME_MACRO"})
+                                    state["target_fsm"] = "CERTI_STEP_13_FIND"
+                                    state["cooldown"] = curr_time + 1.2
+                                    dprint(key, "✅ [인증 불필요 확정 ➔ 13.png 직행] 퍼플 'gameon.png' 활성화 확인! 바탕화면 이동 후 13.png로 게임을 즉시 실행합니다.")
+                                else:
+                                    state["cooldown"] = curr_time + 0.2
                             else:
-                                state["cooldown"] = curr_time + 0.2
+                                state["certi_gameon_seen_time"] = 0.0
+                                elapsed_pb = curr_time - state.get("certi_purple_find_start", curr_time)
+                                pos_pbar_desk = find_certi_img("purple_bar.png", th=0.80, roi_rect=(0, 0, 800, 550))
+
+                                if pos_pbar_desk and curr_time >= state.get("certi_purple_bar_next_t", 0.0):
+                                    state["certi_purple_bar_clicks"] = state.get("certi_purple_bar_clicks", 0) + 1
+                                    state["certi_purple_bar_next_t"] = curr_time + 4.5
+                                    dprint(key, f"🟣 [바탕화면 퍼플 아이콘 실행 ({state['certi_purple_bar_clicks']}회차)] 'purple_bar.png'({pos_pbar_desk[0]}, {pos_pbar_desk[1]}) 더블클릭!")
+                                    start_certi_move_and_action(
+                                        pos_pbar_desk[0], pos_pbar_desk[1],
+                                        next_fsm="CERTI_PURPLE_BUBBLE_FIND",
+                                        double=True,
+                                        use_jitter=False,
+                                        post_wait=2.0,
+                                        desc="바탕화면 purple_bar.png 더블클릭",
+                                        park_after_click=True
+                                    )
+                                elif elapsed_pb >= 3.0 and not state.get("certi_purple_cursor_evaded", False):
+                                    cur_cx_p, cur_cy_p = state.get("cursor_pos", [400, 300])
+                                    evade_tx_p, evade_ty_p = int(round(g_val(640, 720))), int(round(g_val(180, 250)))
+                                    dur_ev_p = apply_human_variance(0.10 + 0.035 * math.log2((math.hypot(evade_tx_p - cur_cx_p, evade_ty_p - cur_cy_p) / 20.0) + 1.0))
+                                    pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": generate_human_deltas(evade_tx_p - cur_cx_p, evade_ty_p - cur_cy_p, duration=dur_ev_p, behavior="CERTI", key=key)})
+                                    state["cursor_pos"] = [evade_tx_p, evade_ty_p]
+                                    state["certi_purple_cursor_evaded"] = True
+                                    state["cooldown"] = curr_time + dur_ev_p + 0.3
+                                    dprint(key, "👀 [퍼플 화면 가림 방지] 커서를 우측 빈 공간으로 치운 뒤 'rec.png'/'gameon.png'를 다시 스캔합니다.")
+                                elif elapsed_pb >= 5.5 and curr_time >= state.get("certi_purple_home_next_t", 0.0):
+                                    state["certi_purple_home_next_t"] = curr_time + 6.0
+                                    state["certi_purple_bar_next_t"] = 0.0
+                                    dprint(key, "🖥️ [퍼플 미감지 ➔ 바탕화면 호출] 바탕화면 'purple_bar.png' 아이콘을 찾기 위해 Win+D를 실행합니다.")
+                                    pico_queues[key].put({"action": "HOME_MACRO"})
+                                    state["cooldown"] = curr_time + 1.0
+                                # --- [sub.png 크롬 백업 전환 주석 처리] ---
+                                # elif elapsed_pb >= 12.0:
+                                #     dprint(key, "⚠️ [퍼플 말풍선 12초 미감지 ➔ 크롬 백업 전환] 'rec.png' 미발견으로 기존 'sub.png' 크롬 인증으로 전환합니다.")
+                                #     state["certi_fallback_chrome"] = True
+                                #     state["certi_from_purple_bubble"] = False
+                                #     state["certi_1_next_desktop_time"] = 0.0
+                                #     pico_queues[key].put({"action": "HOME_MACRO"})
+                                #     state["target_fsm"] = "CERTI_STEP_1_FIND"
+                                #     state["cooldown"] = curr_time + 1.0
+                                else:
+                                    state["cooldown"] = curr_time + 0.2
 
                     # 1단계(백업): 퍼플 말풍선 실패 시 바탕화면 'sub.png' 크롬 인증 실행
                     elif current_fsm == "CERTI_STEP_1_FIND":
@@ -10182,7 +10409,6 @@ def ai_commander_worker(target_pc):
                             state["certi_purple_reclick_cnt"] = 0
                             state["certi_web_used_central"] = None
                             pico_queues[key].put({"action": "WAIT", "delay_min": 0.2, "delay_max": 0.35})
-                            pico_queues[key].put({"action": "CLOSE_TAB"})
 
                             my_num = get_my_central_num()
                             prev_c = str(state.get("certi_curr_central") or my_num).strip()
@@ -10198,10 +10424,10 @@ def ai_commander_worker(target_pc):
                             state["certi_fail_streak"] = streak
                             alive_set = ({c_n for c_n, _ in ALIVE_OTHER_PROXIES} | {my_num}) if _PROXY_HEALTH_CHECKED else set(CENTRAL_ORDER)
                             max_lines = len(alive_set)
+                            next_fail_fsm = "CERTI_WAIT_IP_LOCK"
 
                             if prev_c == "VPN" or alive_set.issubset(failed_set) or streak >= max_lines:
                                 vpn_enter_t = state.get("certi_vpn_enter_time", 0.0)
-                                # 만약 미꾸라지(VPN) 사용 중 6시간이 지난 시점에 fail.png가 떴다면 다시 내 중앙컴(1~13번)부터 순회!
                                 if prev_c == "VPN" and vpn_enter_t > 0.0 and (curr_time - vpn_enter_t >= 21600.0):
                                     dprint(key, "⏰ [미꾸라지VPN 6시간 만료 ➔ 중앙컴 복귀] 6시간이 경과하여 다시 내 중앙컴(1~13번)부터 인증을 시도합니다!")
                                     state["certi_curr_central"] = my_num
@@ -10213,8 +10439,7 @@ def ai_commander_worker(target_pc):
                                     state["certi_web_last_fsm"] = None
                                     state["certi_last_box"] = None
                                     state["certi_ip_lock_log_time"] = 0.0
-                                    state["target_fsm"] = "CERTI_WAIT_IP_LOCK"
-                                    state["cooldown"] = curr_time + 1.2
+                                    next_fail_fsm = "CERTI_WAIT_IP_LOCK"
                                 else:
                                     state["certi_curr_central"] = "VPN"
                                     state["certi_use_sub"] = True
@@ -10223,16 +10448,14 @@ def ai_commander_worker(target_pc):
                                     state["certi_last_box"] = None
 
                                     if prev_c == "VPN":
-                                        dprint(key, "🐟 [현재 미꾸라지 IP 실패 ➔ 다음 미꾸라지 IP 교체] 내 미니컴의 미꾸라지 IP를 다음 한국 서버로 교체합니다!")
-                                        state["target_fsm"] = "CERTI_REQ_VPN_ROTATE"
+                                        dprint(key, "🐟 [현재 모바일/VPN IP 실패 ➔ 다음 IP 교체] 엣지 완전 종료 후 IP를 교체합니다!")
+                                        next_fail_fsm = "CERTI_REQ_VPN_ROTATE"
                                     else:
                                         state["certi_vpn_enter_time"] = curr_time
-                                        dprint(key, "🐟 [1~13번 중앙컴 모두 소진 ➔ 미꾸라지VPN 진입] 향후 6시간 동안 미꾸라지 한국 서버 회선으로 인증을 진행합니다!")
+                                        dprint(key, "🐟 [1~13번 중앙컴 모두 소진 ➔ 모바일/VPN 진입] 엣지 완전 종료 후 모바일/VPN 회선으로 진행합니다!")
                                         state["certi_ip_lock_log_time"] = 0.0
-                                        state["target_fsm"] = "CERTI_WAIT_IP_LOCK"
-                                    state["cooldown"] = curr_time + 1.2
+                                        next_fail_fsm = "CERTI_WAIT_IP_LOCK"
                             else:
-                                # 내 미니컴이 아직 실패하지 않은 다음 중앙컴 선택
                                 next_c = None
                                 curr_idx = CENTRAL_ORDER.index(prev_c) if prev_c in CENTRAL_ORDER else 0
                                 for step in range(1, len(CENTRAL_ORDER) + 1):
@@ -10245,18 +10468,19 @@ def ai_commander_worker(target_pc):
 
                                 if next_c == my_num:
                                     state["certi_use_sub"] = False
-                                    dprint(key, f"🔄 [순번 이동 ➔ 본인IP] {prev_c}번 중앙컴 실패! 본인({my_num}번 중앙컴) '1.png' 회선 사용권을 요청합니다!")
+                                    dprint(key, f"🔄 [순번 이동 ➔ 본인IP] {prev_c}번 중앙컴 실패! 엣지 종료 후 본인({my_num}번 중앙컴) 회선 사용권을 요청합니다!")
                                 else:
                                     state["certi_use_sub"] = True
                                     CURRENT_PROXY_TARGET_NUM[key] = next_c
                                     next_ip = CENTRAL_TAILSCALE_MAP.get(next_c, "")
-                                    dprint(key, f"🔄 [다음 순번 중앙컴 이동] {prev_c}번 회선 fail.png 감지! 다음 순번인 [{next_c}번 중앙컴({next_ip})] 프록시 사용권을 요청합니다!")
+                                    dprint(key, f"🔄 [다음 순번 중앙컴 이동] {prev_c}번 회선 fail.png 감지! 엣지 종료 후 [{next_c}번 중앙컴({next_ip})] 사용권을 요청합니다!")
 
                                 state["certi_web_last_fsm"] = None
                                 state["certi_last_box"] = None
                                 state["certi_ip_lock_log_time"] = 0.0
-                                state["target_fsm"] = "CERTI_WAIT_IP_LOCK"
-                                state["cooldown"] = curr_time + 1.2
+                                next_fail_fsm = "CERTI_WAIT_IP_LOCK"
+
+                            start_edge_close_and_goto(next_fail_fsm, after_close_home=False, desc="fail.png 엣지 종료")
 
                         elif captcha_pos:
                             state["captcha_return_fsm"] = "CERTI_STEP_8_BRANCH"
@@ -10311,7 +10535,19 @@ def ai_commander_worker(target_pc):
                                     )
                             else:
                                 state["certi_last_box"] = prev_box
-                                # 🟣 퍼플 말풍선 클릭 후 8초가 지나도 여전히 rec.png가 보이면(엣지 미실행) 1회 재클릭 ➔ 재차 실패 시 크롬(sub.png) 백업
+                                if find_gameon_active(th=0.85):
+                                    dprint(key, "🟢 [인증 중 gameon.png 활성화 감지] 퍼플 게임실행 버튼 활성 확인! 13.png 실행 판단 단계로 전환합니다.")
+                                    state["certi_purple_find_start"] = curr_time
+                                    state["certi_gameon_seen_time"] = curr_time
+                                    state["target_fsm"] = "CERTI_PURPLE_BUBBLE_FIND"
+                                    state["cooldown"] = curr_time + 0.2
+                                    continue
+
+                                if curr_time - state.get("certi_web_step_start", curr_time) >= 5.0 and curr_time - state.get("certi_910_dbg_log_t", 0.0) >= 5.0:
+                                    state["certi_910_dbg_log_t"] = curr_time
+                                    dprint(key, f"🔎 [9/10 대기 진단] 9.png:{score_9*100:.1f}% / 10.png:{score_10*100:.1f}% (기준 80% 미만 ➔ 배율/로딩 확인)")
+
+                                # 🟣 퍼플 말풍선 클릭 후 8초가 지나도 여전히 rec.png가 보이면(엣지 미실행/뒤숨김) 재클릭 (sub.png 백업은 주석 처리)
                                 if state.get("certi_from_purple_bubble", False) and (curr_time - state.get("certi_purple_click_time", curr_time) >= 8.0):
                                     if find_certi_img("rec.png", th=0.80) or find_certi_img("recerti/rec.png", th=0.80):
                                         re_cnt = state.get("certi_purple_reclick_cnt", 0) + 1
@@ -10322,13 +10558,20 @@ def ai_commander_worker(target_pc):
                                             state["target_fsm"] = "CERTI_PURPLE_BUBBLE_FIND"
                                             state["cooldown"] = curr_time + 0.2
                                         else:
-                                            dprint(key, "⚠️ [퍼플 말풍선 2회 미반응 ➔ 크롬 백업 전환] 엣지 미실행으로 기존 'sub.png' 크롬 인증으로 전환합니다.")
-                                            state["certi_fallback_chrome"] = True
-                                            state["certi_from_purple_bubble"] = False
-                                            state["certi_1_next_desktop_time"] = 0.0
-                                            pico_queues[key].put({"action": "HOME_MACRO"})
-                                            state["target_fsm"] = "CERTI_STEP_1_FIND"
-                                            state["cooldown"] = curr_time + 1.0
+                                            dprint(key, f"🧹 [퍼플 말풍선 {re_cnt}회 미반응 ➔ 숨은 엣지 정리 후 재시도] 잔류 엣지 종료 후 퍼플 말풍선을 다시 클릭합니다.")
+                                            pico_queues[key].put({"action": "KILL_EDGE", "force": False})
+                                            state["certi_purple_find_start"] = curr_time
+                                            state["certi_purple_bar_next_t"] = curr_time + 2.5
+                                            state["target_fsm"] = "CERTI_PURPLE_BUBBLE_FIND"
+                                            state["cooldown"] = curr_time + 2.2
+                                            # --- [sub.png 크롬 백업 전환 주석 처리] ---
+                                            # dprint(key, "⚠️ [퍼플 말풍선 2회 미반응 ➔ 크롬 백업 전환] 엣지 미실행으로 기존 'sub.png' 크롬 인증으로 전환합니다.")
+                                            # state["certi_fallback_chrome"] = True
+                                            # state["certi_from_purple_bubble"] = False
+                                            # state["certi_1_next_desktop_time"] = 0.0
+                                            # pico_queues[key].put({"action": "HOME_MACRO"})
+                                            # state["target_fsm"] = "CERTI_STEP_1_FIND"
+                                            # state["cooldown"] = curr_time + 1.0
                                         continue
                                 state["cooldown"] = curr_time + 0.2
 
@@ -10760,15 +11003,14 @@ def ai_commander_worker(target_pc):
                                     state["cooldown"] = curr_time + 2.0  # 💡 6단계->2단계: 2회차 캡차 확인 후 2.0초 대기 뒤 촬영/매칭!
                                 else:
                                     release_central_ip_lock_async(key)
-                                    pico_queues[key].put({"action": "CLOSE_TAB"})
                                     my_num_cap = get_my_central_num()
                                     prev_c_cap = str(state.get("certi_curr_central") or my_num_cap).strip()
                                     state["certi_web_used_central"] = None
                                     state["certi_web_last_fsm"] = None
                                     state["certi_last_box"] = None
                                     if prev_c_cap == "VPN":
-                                        dprint(key, "⚠️ [캡차 30회 연속 초과] 창을 닫고 모바일/VPN IP를 교체하여 다시 시도합니다.")
-                                        state["target_fsm"] = "CERTI_REQ_VPN_ROTATE"
+                                        dprint(key, "⚠️ [캡차 30회 연속 초과] 엣지 완전 종료 후 모바일/VPN IP를 교체합니다.")
+                                        next_cap_fsm = "CERTI_REQ_VPN_ROTATE"
                                     else:
                                         next_c_cap = get_next_central_in_order(prev_c_cap)
                                         state["certi_curr_central"] = next_c_cap
@@ -10777,10 +11019,10 @@ def ai_commander_worker(target_pc):
                                         else:
                                             state["certi_use_sub"] = True
                                             CURRENT_PROXY_TARGET_NUM[key] = next_c_cap
-                                        dprint(key, f"⚠️ [캡차 30회 연속 초과] [{prev_c_cap}번 ➔ {next_c_cap}번 중앙컴] IP로 교체 후 다시 시도합니다.")
+                                        dprint(key, f"⚠️ [캡차 30회 연속 초과] [{prev_c_cap}번 ➔ {next_c_cap}번 중앙컴] 엣지 완전 종료 후 IP를 교체합니다.")
                                         state["certi_ip_lock_log_time"] = 0.0
-                                        state["target_fsm"] = "CERTI_WAIT_IP_LOCK"
-                                    state["cooldown"] = curr_time + 1.2
+                                        next_cap_fsm = "CERTI_WAIT_IP_LOCK"
+                                    start_edge_close_and_goto(next_cap_fsm, after_close_home=False, desc="캡차 30회 초과 엣지 종료")
                             else:
                                 state["target_fsm"] = ret_fsm
                                 state["cooldown"] = curr_time + 0.2
@@ -10805,22 +11047,16 @@ def ai_commander_worker(target_pc):
                                     CURRENT_PROXY_TARGET_NUM[key] = next_c_suc
                                 dprint(key, f"🔄 [순차 IP 로테이션 예약] [{curr_c_suc}번 중앙컴] 인증 성공! 다음 인증은 [{next_c_suc}번 중앙컴] IP로 시도합니다.")
                             pico_queues[key].put({"action": "WAIT", "delay_min": 0.2, "delay_max": 0.35})
-                            pico_queues[key].put({"action": "CLOSE_TAB"})
                             state["certi_from_purple_bubble"] = False
                             state["certi_purple_reclick_cnt"] = 0
                             if state.get("certi_from_closed_game", False):
                                 state["certi_from_closed_game"] = False
-                                pico_queues[key].put({"action": "HOME_MACRO"})
                                 state["certi_13_wait_mode"] = "CLOSED_START"
-                                state["certi_next_desktop_time"] = curr_time + 2.5
-                                state["target_fsm"] = "CERTI_STEP_13_FIND"
-                                state["cooldown"] = curr_time + 1.5
-                                dprint(key, "✅ [인증 성공 ➔ 13.png 직행] 브라우저 종료 및 바탕화면(Win+D) 이동 후 13.png(게임 실행)로 진입합니다!")
+                                dprint(key, "✅ [인증 성공 ➔ 엣지 종료 검증 후 13.png 직행] 엣지 완전 종료 및 바탕화면 이동 후 13.png로 진입합니다!")
+                                start_edge_close_and_goto("CERTI_STEP_13_FIND", after_close_home=True, desc="인증 성공 엣지 종료")
                             else:
-                                dprint(key, "✅ [인증 성공 & IP 반납 완료] 'suc.png' 감지 완료! 브라우저를 닫고 12.png(실행 중인 리니지 창)를 먼저 확인합니다.")
-                                state["certi_12_find_start"] = curr_time + 1.0
-                                state["target_fsm"] = "CERTI_STEP_12_FIND"
-                                state["cooldown"] = curr_time + 1.0
+                                dprint(key, "✅ [인증 성공 & IP 반납 완료] 'suc.png' 감지! 엣지 완전 종료 후 12.png를 확인합니다.")
+                                start_edge_close_and_goto("CERTI_STEP_12_FIND", after_close_home=False, desc="인증 성공 엣지 종료")
                         elif find_certi_img("fail.png", th=0.82):
                             dprint(key, "🚨 [입력 후 IP한도초과 감지] 'fail.png' 포착! 즉시 실패 분기(CERTI_STEP_8_BRANCH)로 넘겨 다음 IP로 교체합니다.")
                             state["certi_from_purple_bubble"] = False
@@ -36774,6 +37010,8 @@ for i, pc in enumerate(MINI_PCS):
                 f'&&reg add %k% /v DefaultCookiesSetting /t reg_dword /d 4 /f'
                 f'&&reg add %k%\\ClearBrowsingDataOnExitList /v 1 /t reg_sz /d cookies_and_other_site_data /f'
                 f'&&reg add %k%\\ClearBrowsingDataOnExitList /v 2 /t reg_sz /d cached_images_and_files /f'
+                f'&&reg add %k% /v AskBeforeCloseEnabled /t reg_dword /d 0 /f'
+                f'&&reg add %k% /v HideRestoreDialogEnabled /t reg_dword /d 1 /f'
                 f'&&start msedge edge://policy edge://settings/defaultBrowser&&exit'
             )
             _safe_type(reg_cmds)
