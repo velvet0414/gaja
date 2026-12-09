@@ -2629,10 +2629,105 @@ def _extract_bong_floor_num(dng_str):
         return int(m.group(1))
     return 0
 
+def _normalize_plan_dungeon_name(raw_str, curr_dng=""):
+    """메모장 표기(예: '5-1', '사던4-1', '사던 3층', '수던 1-1', '4-5')를 DUNGEON_ASSETS 정식 키로 정규화합니다."""
+    import re
+    s = str(raw_str or "").strip()
+    if not s:
+        return ""
+    if s in DUNGEON_ASSETS:
+        return s
+
+    if s.startswith("본던"):
+        cand = re.sub(r'^본던\s*', '본던 ', s)
+        if cand == "본던 3":
+            cand = "본던 3층"
+    elif s.startswith("사던"):
+        cand = re.sub(r'^사던\s*', '사던 ', s)
+        if cand in ("사던 2", "사던 3"):
+            cand = f"{cand}층"
+    elif s.startswith("수던"):
+        cand = re.sub(r'^수던\s*', '수던', s)
+    elif s.startswith("개미굴"):
+        cand = re.sub(r'^개미굴\s*', '개미굴 ', s)
+        if re.match(r'^개미굴 \d+$', cand):
+            cand = f"{cand}층"
+    elif s.startswith(("기란", "기던")):
+        cand = re.sub(r'^(?:기란|기던)\s*', '기란 ', s)
+        if re.match(r'^기란 \d+$', cand):
+            cand = f"{cand}층"
+    elif s.startswith("오땅"):
+        cand = re.sub(r'^오땅[\s-]*', '오땅-', s)
+    elif s.lower() == "event1":
+        cand = "event1"
+    else:
+        # 접두사 없이 숫자/층/계절만 적은 경우 현재 캐릭터의 사냥터 접두사를 우선 보완
+        c_str = str(curr_dng or "").strip()
+        if "사던" in c_str or "silver" in c_str.lower():
+            cand = f"사던 {s}"
+            if cand in ("사던 2", "사던 3"):
+                cand = f"{cand}층"
+        elif "수던" in c_str or "heine" in c_str.lower():
+            cand = f"수던{s}"
+        elif "개미굴" in c_str:
+            cand = f"개미굴 {s}"
+            if re.match(r'^개미굴 \d+$', cand):
+                cand = f"{cand}층"
+        elif "기란" in c_str or "기던" in c_str:
+            cand = f"기란 {s}"
+            if re.match(r'^기란 \d+$', cand):
+                cand = f"{cand}층"
+        elif "오땅" in c_str:
+            cand = f"오땅-{s}"
+        else:
+            cand = f"본던 {s}"
+            if cand == "본던 3":
+                cand = "본던 3층"
+
+    return cand
+
+def _get_dungeon_family_and_floor(dng_str):
+    """사냥터 계열(본던/사던/수던/개미굴/기란/오땅/event1)과 층(또는 계절) 식별자를 반환합니다."""
+    import re
+    s = str(dng_str or "").strip()
+    if "본던" in s or "gludio" in s.lower():
+        if "5to6" in s:
+            return "본던", 6
+        m = re.search(r'(\d+)', s)
+        return "본던", (int(m.group(1)) if m else 0)
+    if "사던" in s or "silver" in s.lower():
+        if "3to4" in s:
+            return "사던", 4
+        m = re.search(r'(\d+)', s)
+        return "사던", (int(m.group(1)) if m else 0)
+    if "수던" in s or "heine" in s.lower():
+        return "수던", 3
+    if "개미굴" in s:
+        m = re.search(r'(\d+)', s)
+        return "개미굴", (int(m.group(1)) if m else 0)
+    if "기란" in s or "기던" in s:
+        m = re.search(r'(\d+)', s)
+        return "기란", (int(m.group(1)) if m else 0)
+    if "오땅" in s:
+        for season in ("봄", "여름", "가을", "겨울"):
+            if season in s:
+                return "오땅", season
+        return "오땅", 0
+    if s.lower() == "event1":
+        return "event1", 1
+    return s, 0
+
+def _is_same_dungeon_family(dng_a, dng_b):
+    """두 사냥터가 같은 던전 계열(본던끼리, 사던끼리 등)인지 판별합니다."""
+    fam_a, _ = _get_dungeon_family_and_floor(dng_a)
+    fam_b, _ = _get_dungeon_family_and_floor(dng_b)
+    if not fam_a or not fam_b:
+        return True
+    return fam_a == fam_b
+
 def apply_bong_assignment_to_self(my_key, new_dng, new_inv_grp, source_label="수동반영", is_auto=False):
-    """배정된 사냥터와 초대조를 내 클라이언트에 반영합니다. (타 층 이동 시 다음 마을 정비 예약)"""
+    """배정된 사냥터와 초대조를 내 클라이언트에 반영합니다. (같은 층 즉시 / 5➔6·사던3➔4 즉시 진격 / 그 외 다음 정비 예약)"""
     try:
-        import re
         if my_key not in gui_vars or my_key not in ai_states:
             return
         v_dict = gui_vars[my_key]
@@ -2643,12 +2738,7 @@ def apply_bong_assignment_to_self(my_key, new_dng, new_inv_grp, source_label="�
             dprint(my_key, f"🛡️ [{source_label} 스킵] '자동배치' 체크가 꺼져 있어 배정('{new_dng}')을 무시합니다.")
             return
 
-        new_dng = re.sub(r'^본던\s*', '본던 ', str(new_dng or "").strip())
-        new_inv_grp = str(new_inv_grp or "선택안함").strip()
-        if not new_dng:
-            return
-
-        # ✅ 파티 이동식을 켜기 전에 현재 실제 활성 탭의 사냥터부터 먼저 판독!
+        # ✅ 모드 변경 전에 현재 실제 활성 탭의 사냥터부터 먼저 판독!
         was_party_on = bool(
             (v_dict["use_party_hunt"].get() if "use_party_hunt" in v_dict else False) or
             (v_dict["use_party_fixed"].get() if "use_party_fixed" in v_dict else False)
@@ -2656,19 +2746,32 @@ def apply_bong_assignment_to_self(my_key, new_dng, new_inv_grp, source_label="�
         curr_dng = (v_dict["party_dungeon_name"].get() if was_party_on else v_dict["dungeon_name"].get()).strip()
         curr_inv = v_dict["invite_group"].get().strip()
 
-        # 파티 이동식 자동 활성화
-        if "use_party_hunt" in v_dict and not v_dict["use_party_hunt"].get():
-            v_dict["use_party_hunt"].set(True)
-        if "use_party_fixed" in v_dict and v_dict["use_party_fixed"].get():
-            v_dict["use_party_fixed"].set(False)
+        new_dng = _normalize_plan_dungeon_name(new_dng, curr_dng)
+        new_inv_grp = str(new_inv_grp or "선택안함").strip()
+        if not new_dng or new_dng not in DUNGEON_ASSETS:
+            dprint(my_key, f"⚠️ [{source_label} 무시] 존재하지 않는 사냥터 이름('{new_dng}')입니다.")
+            return
 
-        # 이미 양쪽 탭 사냥터와 초대조가 모두 동일하게 맞춰져 있으면 중복 처리 스킵
+        # 사던 2·3층은 항상 파티없음('선택안함')으로 강제 고정
+        if new_dng in ("사던 2층", "사던 3층"):
+            new_inv_grp = "선택안함"
+
+        need_party_hunt_enable = bool(
+            ("본던" in new_dng or new_dng.startswith("사던 4-")) and
+            (
+                ("use_party_hunt" in v_dict and not v_dict["use_party_hunt"].get()) or
+                ("use_party_fixed" in v_dict and v_dict["use_party_fixed"].get())
+            )
+        )
+
+        # 이미 양쪽 탭 사냥터와 초대조(및 파티모드)가 모두 동일하게 맞춰져 있으면 중복 처리 스킵
         if (
+            not need_party_hunt_enable and
             curr_dng == new_dng and
             v_dict["party_dungeon_name"].get().strip() == new_dng and
             v_dict["dungeon_name"].get().strip() == new_dng and
             curr_inv == new_inv_grp and
-            st.get("override_dungeon_name") != "본던 5to6"
+            st.get("override_dungeon_name") not in ("본던 5to6", "사던 3to4")
         ):
             if st.get("reserved_next_dng"):
                 st.pop("reserved_next_dng", None)
@@ -2684,15 +2787,25 @@ def apply_bong_assignment_to_self(my_key, new_dng, new_inv_grp, source_label="�
             st.get("town_thread_running", False)
         )
 
-        real_curr_floor = 5 if st.get("override_dungeon_name") == "본던 5to6" else _extract_bong_floor_num(curr_dng)
-        new_floor = _extract_bong_floor_num(new_dng)
+        ovr_now = st.get("override_dungeon_name")
+        if ovr_now == "본던 5to6":
+            curr_fam, real_curr_floor = "본던", 5
+        elif ovr_now == "사던 3to4":
+            curr_fam, real_curr_floor = "사던", 3
+        else:
+            curr_fam, real_curr_floor = _get_dungeon_family_and_floor(curr_dng)
+        new_fam, new_floor = _get_dungeon_family_and_floor(new_dng)
 
-        def _trigger_party_regroup_if_needed(old_grp, target_grp):
+        def _trigger_party_regroup_if_needed(old_grp, target_grp, old_fam=curr_fam, target_fam=new_fam):
             now_t = time.time()
             actual_grp = str(st.get("actual_joined_inv_grp", "")).strip()
-            if old_grp != target_grp or (actual_grp and actual_grp != target_grp):
+            actual_fam = str(st.get("actual_joined_dng_fam", "")).strip()
+            fam_changed = bool(target_grp != "선택안함" and old_fam and target_fam and old_fam != target_fam)
+            actual_fam_mismatch = bool(target_grp != "선택안함" and actual_fam and target_fam and actual_fam != target_fam)
+            if old_grp != target_grp or (actual_grp and actual_grp != target_grp) or fam_changed or actual_fam_mismatch:
                 was_partied = bool(st.get("in_ingame_party", False) or st.get("need_party_leave", False) or actual_grp)
                 st["last_invite_group"] = target_grp
+                st["last_invite_dng_fam"] = target_fam
                 st["no_red_arrow_streak"] = 0
                 st["solo_red_arrow_streak"] = 0
                 st["is_invite_leader"] = False
@@ -2713,14 +2826,17 @@ def apply_bong_assignment_to_self(my_key, new_dng, new_inv_grp, source_label="�
                 if was_partied:
                     st["need_party_leave"] = True
                     st["leaving_from_group"] = actual_grp or old_grp
+                    st["leaving_from_dng_fam"] = actual_fam or old_fam
                     st["waiting_party_leave_verify"] = False
                     st["need_party_invite_req"] = False
-                    dprint(my_key, f"🚪 [파티조 재배치] 기존({old_grp}조) ➔ 신규({target_grp}조) 변경! 인게임 '/파티탈퇴' 후 새 파티로 가입합니다.")
+                    dprint(my_key, f"🚪 [파티조 재배치] 기존({actual_fam or old_fam}/{old_grp}조) ➔ 신규({target_fam}/{target_grp}조) 변경! 인게임 '/파티탈퇴' 후 새 파티로 가입합니다.")
                 else:
                     st["need_party_leave"] = False
                     st["leaving_from_group"] = "선택안함"
+                    st["leaving_from_dng_fam"] = ""
                     st["in_ingame_party"] = False
                     st["actual_joined_inv_grp"] = ""
+                    st["actual_joined_dng_fam"] = ""
                     if target_grp != "선택안함":
                         st["invite_group_join_time"] = now_t
                         st["invite_listen_until"] = now_t + 0.8
@@ -2729,12 +2845,19 @@ def apply_bong_assignment_to_self(my_key, new_dng, new_inv_grp, source_label="�
                         st["invite_group_join_time"] = 0.0
                         st["need_party_invite_req"] = False
 
-        # 1) 마을/인증 중이거나, 같은 층 내 라인 이동인 경우 -> 즉시 반영!
-        if is_in_town_or_certi or real_curr_floor == new_floor or real_curr_floor == 0:
+        # 1) 마을/인증 중이거나, 같은 던전의 같은 층 내 라인·파티 이동인 경우 -> 즉시 반영!
+        if is_in_town_or_certi or (curr_fam == new_fam and (real_curr_floor == new_floor or real_curr_floor == 0)):
             st.pop("reserved_next_dng", None)
             st.pop("reserved_next_inv_grp", None)
-            if real_curr_floor == new_floor and st.get("override_dungeon_name") == "본던 5to6":
+            if curr_fam == "본던" and real_curr_floor == new_floor and st.get("override_dungeon_name") == "본던 5to6":
                 st.pop("override_dungeon_name", None)
+            elif curr_fam == "사던" and real_curr_floor == new_floor and st.get("override_dungeon_name") == "사던 3to4":
+                st.pop("override_dungeon_name", None)
+            if "본던" in new_dng or new_dng.startswith("사던 4-"):
+                if "use_party_hunt" in v_dict and not v_dict["use_party_hunt"].get():
+                    v_dict["use_party_hunt"].set(True)
+                if "use_party_fixed" in v_dict and v_dict["use_party_fixed"].get():
+                    v_dict["use_party_fixed"].set(False)
             v_dict["party_dungeon_name"].set(new_dng)
             v_dict["dungeon_name"].set(new_dng)
             v_dict["invite_group"].set(new_inv_grp)
@@ -2760,10 +2883,16 @@ def apply_bong_assignment_to_self(my_key, new_dng, new_inv_grp, source_label="�
             save_settings()
             dprint(my_key, f"🎯 [{source_label} 즉시적용] 사냥터: '{curr_dng}' ➔ '{new_dng}' | 초대조: '{curr_inv}' ➔ '{new_inv_grp}' 반영 완료!")
 
-        # 2) 현재 5층 사냥 중인데 6층으로 배정된 경우 -> 기존 5층 엠탐/대기를 풀고 즉시 '본던 5to6' 계단 진격!
-        elif real_curr_floor == 5 and new_floor == 6:
+        # 2) 본던 5➔6층 또는 사던 3➔4층 진격 -> 기존 대기/엠탐 해제 후 즉시 포탈 진격!
+        elif (curr_fam == "본던" and new_fam == "본던" and real_curr_floor == 5 and new_floor == 6) or (curr_fam == "사던" and new_fam == "사던" and real_curr_floor == 3 and new_floor == 4):
+            target_ovr = "본던 5to6" if curr_fam == "본던" else "사던 3to4"
             st.pop("reserved_next_dng", None)
             st.pop("reserved_next_inv_grp", None)
+            if "본던" in new_dng or new_dng.startswith("사던 4-"):
+                if "use_party_hunt" in v_dict and not v_dict["use_party_hunt"].get():
+                    v_dict["use_party_hunt"].set(True)
+                if "use_party_fixed" in v_dict and v_dict["use_party_fixed"].get():
+                    v_dict["use_party_fixed"].set(False)
             v_dict["party_dungeon_name"].set(new_dng)
             v_dict["dungeon_name"].set(new_dng)
             v_dict["invite_group"].set(new_inv_grp)
@@ -2790,29 +2919,35 @@ def apply_bong_assignment_to_self(my_key, new_dng, new_inv_grp, source_label="�
             st["standby_reason"] = ""
             st["retreat_reason"] = ""
 
-            st["override_dungeon_name"] = "본던 5to6"
+            st["override_dungeon_name"] = target_ovr
             st["entered_target_floor"] = False
             st["portal_retry_mode"] = False
             st["portal_entry_start_time"] = 0
+            st["scan_6f_continuous"] = False
+            st["waiting_for_6f_in"] = False
+            st["sadeon_step_try_cnt"] = 0
+            st["sadeon_on_spot_timer_reset"] = False
             st["dungeon_map_pos"] = None
             st["dungeon_last_map_pos"] = None
+            st["last_full_scan_time"] = 0.0
             st["dungeon_global_path"] = []
             st["current_target_node"] = None
+            st["is_out_of_zone"] = False
             if raw_fsm in ["PARTY_WAIT", "PARTY_ACTIVE_STANDBY", "PARTY_RETREAT_NAV", "PARTY_MPTAM_FLEE_NAV", "SQUAD_WAIT"]:
                 st["target_fsm"] = "IDLE"
                 st["backup_target_fsm"] = "IDLE"
 
             sync_gui_vars(schedule_next=False)
             save_settings()
-            dprint(my_key, f"🚀 [{source_label} 5➔6층 즉시진격] 목표 '{new_dng}'(초대조:{new_inv_grp}) 설정 & 5층 대기 해제 후 '본던 5to6' 계단 이동 가동!")
+            dprint(my_key, f"🚀 [{source_label} {real_curr_floor}➔{new_floor}층 즉시진격] 목표 '{new_dng}'(초대조:{new_inv_grp}) 설정 & 대기 해제 후 '{target_ovr}' 포탈 이동 가동!")
 
-        # 3) 4↔5층, 6➔5층, 6↔4층 등 층간 이동 로직이 없는 경우 -> 현재 사냥 유지 후 다음 마을 정비 때 변경 예약!
+        # 3) 그 외 층간 이동(사던 4➔3/2층, 본던 4↔5층, 6➔5층 등) -> 현재 사냥 유지 후 다음 마을 정비 시 변경 예약!
         else:
             if st.get("reserved_next_dng") == new_dng and st.get("reserved_next_inv_grp") == new_inv_grp:
                 return
             st["reserved_next_dng"] = new_dng
             st["reserved_next_inv_grp"] = new_inv_grp
-            dprint(my_key, f"📌 [{source_label} 다음정비 예약] 현재 {real_curr_floor}층('{curr_dng}') 사냥 유지 ➔ 다음 마을 귀환/정비 시 '{new_dng}'(초대조:{new_inv_grp})로 자동 변경됩니다!")
+            dprint(my_key, f"📌 [{source_label} 다음정비 예약] 현재 '{curr_dng}' 사냥 유지 ➔ 다음 마을 귀환/정비 시 '{new_dng}'(초대조:{new_inv_grp})로 자동 변경됩니다!")
     except Exception as e:
         print(f"⚠️ [{my_key}] 사냥터 배정 반영 오류: {e}")
 
@@ -3049,6 +3184,7 @@ def local_ipc_broadcaster_thread(my_key):
                     "actual_joined_grp": str(st.get("actual_joined_inv_grp", "")),
                     "is_leaving_party": is_leaving_now,
                     "leaving_from_group": str(st.get("leaving_from_group", "선택안함")) if is_leaving_now else "선택안함",
+                    "leaving_from_dng_fam": str(st.get("leaving_from_dng_fam", "")) if is_leaving_now else "",
                     "central_num": my_c_int,
                     "mini_num": my_m_int,
                     "pc_key": my_key,
@@ -3448,8 +3584,9 @@ def get_robust_map_pos(img_bgr, full_map_edges_ref, last_pos=None, allow_full_sc
         if TARGET_PC_KEY in ai_states and ai_states[TARGET_PC_KEY].get("override_dungeon_name"):
             current_dng = ai_states[TARGET_PC_KEY]["override_dungeon_name"]
             
+        is_sadeon_map = ("사던" in current_dng or "silver" in current_dng.lower())
         is_bondon = False
-        if "본던" in current_dng or "gludio" in current_dng.lower() or "사던" in current_dng or "silver" in current_dng.lower():
+        if "본던" in current_dng or "gludio" in current_dng.lower() or is_sadeon_map:
             is_bondon = True
             OFFSET_X = 1
             OFFSET_Y = 1
@@ -3472,11 +3609,17 @@ def get_robust_map_pos(img_bgr, full_map_edges_ref, last_pos=None, allow_full_sc
             minimap_processed[0, 0] = 0
             minimap_processed[-1, -1] = 255
 
-            if is_bondon:
+            if is_sadeon_map:
+                MATCH_THRESHOLD = 0.35
+                FULL_SCAN_THRESHOLD = 0.48
+                skip_ground_check = False
+            elif is_bondon:
                 MATCH_THRESHOLD = 0.30
+                FULL_SCAN_THRESHOLD = 0.30
                 skip_ground_check = False # 본던은 벽(장애물)이 있으므로 바닥 검사 유지
             else:
                 MATCH_THRESHOLD = 0.15
+                FULL_SCAN_THRESHOLD = 0.15
                 skip_ground_check = True
         else:
             cv2.circle(minimap_gray, (true_cx, true_cy), 8, 128, -1)
@@ -3484,6 +3627,7 @@ def get_robust_map_pos(img_bgr, full_map_edges_ref, last_pos=None, allow_full_sc
             full_map_target = full_map_edges_ref
 
             MATCH_THRESHOLD = 0.15
+            FULL_SCAN_THRESHOLD = 0.15
             skip_ground_check = False
 
         best_match_pos = None
@@ -3548,7 +3692,7 @@ def get_robust_map_pos(img_bgr, full_map_edges_ref, last_pos=None, allow_full_sc
             for _ in range(25):
                 _, max_val, _, max_loc = cv2.minMaxLoc(temp_res)
 
-                if np.isinf(max_val) or np.isnan(max_val) or max_val < MATCH_THRESHOLD:
+                if np.isinf(max_val) or np.isnan(max_val) or max_val < FULL_SCAN_THRESHOLD:
                     break
 
                 cand_x = max_loc[0] + true_cx
@@ -12016,16 +12160,22 @@ def ai_commander_worker(target_pc):
                     pass
 
             my_inv_grp = str(settings.get("invite_group", "선택안함"))
+            my_dng_fam, _ = _get_dungeon_family_and_floor(active_dungeon)
             my_char_name = str(settings.get("char_name", "")).strip()
 
-            # 🔄 [초대조 변경 감지 시 기존 파티 탈퇴(/파티탈퇴) 예약]
+            # 🔄 [초대조 또는 던전 계열 변경 감지 시 기존 파티 탈퇴(/파티탈퇴) 예약]
             if "last_invite_group" not in state:
                 state["last_invite_group"] = my_inv_grp
+            if "last_invite_dng_fam" not in state:
+                state["last_invite_dng_fam"] = my_dng_fam
             prev_inv_grp = state.get("last_invite_group", my_inv_grp)
+            prev_dng_fam = state.get("last_invite_dng_fam", my_dng_fam)
 
-            if prev_inv_grp != my_inv_grp:
+            dng_fam_changed = bool(my_inv_grp != "선택안함" and prev_dng_fam and my_dng_fam and prev_dng_fam != my_dng_fam)
+            if prev_inv_grp != my_inv_grp or dng_fam_changed:
                 was_in_party_before_change = bool(state.get("in_ingame_party", False) or party_marker_px >= 5 or state.get("need_party_leave", False))
                 state["last_invite_group"] = my_inv_grp
+                state["last_invite_dng_fam"] = my_dng_fam
                 state["no_red_arrow_streak"] = 0
                 state["solo_red_arrow_streak"] = 0
                 state["is_invite_leader"] = False
@@ -12047,14 +12197,17 @@ def ai_commander_worker(target_pc):
                 if was_in_party_before_change:
                     state["need_party_leave"] = True
                     state["leaving_from_group"] = prev_inv_grp
+                    state["leaving_from_dng_fam"] = prev_dng_fam
                     state["waiting_party_leave_verify"] = False
                     state["need_party_invite_req"] = False
-                    dprint(key, f"🚪 [초대조 변경 ➔ 파티탈퇴 예약] 기존 조({prev_inv_grp})에서 새 조({my_inv_grp})로 변경됨! 먼저 '/파티탈퇴'를 실행한 뒤 새 조에 합류합니다.")
+                    dprint(key, f"🚪 [초대조/던전계열 변경 ➔ 파티탈퇴 예약] 기존({prev_dng_fam}/{prev_inv_grp}조) ➔ 신규({my_dng_fam}/{my_inv_grp}조) 변경! 먼저 '/파티탈퇴' 후 새 조에 합류합니다.")
                 else:
                     state["need_party_leave"] = False
                     state["leaving_from_group"] = "선택안함"
+                    state["leaving_from_dng_fam"] = ""
                     state["in_ingame_party"] = False
                     state["actual_joined_inv_grp"] = ""
+                    state["actual_joined_dng_fam"] = ""
                     if my_inv_grp != "선택안함":
                         state["invite_group_join_time"] = curr_time
                         state["invite_listen_until"] = curr_time + 0.8
@@ -12079,24 +12232,31 @@ def ai_commander_worker(target_pc):
                             state["in_ingame_party"] = True
                             state["need_party_leave"] = True
                             state["leaving_from_group"] = "선택안함"
+                            state["leaving_from_dng_fam"] = ""
                             state["waiting_party_leave_verify"] = False
                             state["need_party_invite_req"] = False
                             dprint(key, "🚪 [솔플조 파티 감지 ➔ 파티탈퇴] 현재 GUI 초대조가 '선택안함'(솔플)인데 미니맵에 파티가 감지되어 '/파티탈퇴'를 실행합니다!")
-                        # 🛡️ [판독 2: 기억된 실제 가입 조(actual_joined_inv_grp)와 현재 GUI 초대조가 다른 경우 -> 즉시 파티탈퇴 후 재가입!]
-                        elif state.get("actual_joined_inv_grp") and state.get("actual_joined_inv_grp") != my_inv_grp:
-                            old_j_grp = state.get("actual_joined_inv_grp")
+                        # 🛡️ [판독 2: 기억된 실제 가입 조/던전계열과 현재 GUI 지정이 다른 경우 -> 즉시 파티탈퇴 후 재가입!]
+                        elif (
+                            (state.get("actual_joined_inv_grp") and state.get("actual_joined_inv_grp") != my_inv_grp) or
+                            (state.get("actual_joined_dng_fam") and my_dng_fam and state.get("actual_joined_dng_fam") != my_dng_fam)
+                        ):
+                            old_j_grp = state.get("actual_joined_inv_grp") or my_inv_grp
+                            old_j_fam = state.get("actual_joined_dng_fam") or my_dng_fam
                             state["in_ingame_party"] = True
                             state["need_party_leave"] = True
                             state["leaving_from_group"] = old_j_grp
+                            state["leaving_from_dng_fam"] = old_j_fam
                             state["waiting_party_leave_verify"] = False
                             state["need_party_invite_req"] = False
-                            dprint(key, f"🚪 [타 파티 잔류 감지 ➔ 파티탈퇴] 실제 가입된 파티({old_j_grp}조)가 현재 GUI 지정 파티({my_inv_grp}조)와 달라 '/파티탈퇴' 후 재가입합니다!")
+                            dprint(key, f"🚪 [타 파티 잔류 감지 ➔ 파티탈퇴] 실제 가입된 파티({old_j_fam}/{old_j_grp}조)가 현재 GUI 지정({my_dng_fam}/{my_inv_grp}조)과 달라 '/파티탈퇴' 후 재가입합니다!")
                         else:
                             if state.get("waiting_party_minimap_verify", False) or not state.get("in_ingame_party", False):
-                                dprint(key, f"✅ [미니맵 파티 확인] 중앙 주황/노랑 픽셀({party_marker_px}개) 감지! ({my_inv_grp}조) 파티 합류 성공으로 확정합니다.")
+                                dprint(key, f"✅ [미니맵 파티 확인] 중앙 주황/노랑 픽셀({party_marker_px}개) 감지! ({my_dng_fam}/{my_inv_grp}조) 파티 합류 성공으로 확정합니다.")
                                 state["party_mismatch_grace_until"] = curr_time + 8.0
                             state["in_ingame_party"] = True
                             state["actual_joined_inv_grp"] = my_inv_grp
+                            state["actual_joined_dng_fam"] = my_dng_fam
                             state["need_party_invite_req"] = False
                             state["waiting_party_minimap_verify"] = False
                             state["pending_leader_invite_sig"] = False
@@ -12118,8 +12278,10 @@ def ai_commander_worker(target_pc):
                         state["need_party_leave"] = False
                         state["waiting_party_leave_verify"] = False
                         state["leaving_from_group"] = "선택안함"
+                        state["leaving_from_dng_fam"] = ""
                         state["in_ingame_party"] = False
                         state["actual_joined_inv_grp"] = ""
+                        state["actual_joined_dng_fam"] = ""
                         state["is_invite_leader"] = False
                         state["had_party_as_leader"] = False
                         state["not_party_leader_locked"] = False
@@ -12171,6 +12333,7 @@ def ai_commander_worker(target_pc):
                             if state["solo_red_arrow_streak"] >= 5:
                                 state["in_ingame_party"] = False
                                 state["actual_joined_inv_grp"] = ""
+                                state["actual_joined_dng_fam"] = ""
                                 state["not_party_leader_locked"] = False
                                 if (
                                     my_inv_grp != "선택안함" and
@@ -12294,10 +12457,16 @@ def ai_commander_worker(target_pc):
                 with party_lock:
                     for p_uid, p_info in list(global_invite_states.items()):
                         if curr_time - p_info.get("recv_time", 0.0) <= 3.5:
+                            p_dng_str = p_info.get("override_dungeon_name") or p_info.get("dungeon_name", "")
                             if p_info.get("is_leaving_party", False) and str(p_info.get("leaving_from_group", "")) == my_inv_grp:
-                                someone_leaving_our_group = True
+                                p_leave_fam = str(p_info.get("leaving_from_dng_fam", "")).strip()
+                                is_same_leave_fam = (p_leave_fam == my_dng_fam) if p_leave_fam else _is_same_dungeon_family(active_dungeon, p_dng_str)
+                                if is_same_leave_fam and p_info.get("in_hunting_ground", False):
+                                    someone_leaving_our_group = True
                                 continue
                             if str(p_info.get("invite_group", "선택안함")) == my_inv_grp and not p_info.get("is_leaving_party", False):
+                                if not _is_same_dungeon_family(active_dungeon, p_dng_str):
+                                    continue
                                 if p_info.get("raw_in_party", p_info.get("in_party", False)):
                                     any_same_grp_raw_partied = True
                                 if p_info.get("in_game", False):
@@ -14183,7 +14352,12 @@ def ai_commander_worker(target_pc):
             is_m_out_of_zone = state.get("is_out_of_zone", False)
             is_party_zone_chk2 = settings.get("use_party_hunt", False) or settings.get("use_party_fixed", False)
             dng_zone_chk_early = settings.get("dungeon_name", "")
+            is_sadeon_23f_all_zone_early = bool(settings.get("use_party_hunt", False) and active_dungeon in ("사던 2층", "사던 3층"))
             is_solo_zone_mode = ("본던 2-" in dng_zone_chk_early or "본던 4-" in dng_zone_chk_early or "본던 5-" in dng_zone_chk_early or "본던 6-" in dng_zone_chk_early or "본던 7-" in dng_zone_chk_early or "사던 4-" in dng_zone_chk_early) and not is_party_zone_chk2
+
+            if is_sadeon_23f_all_zone_early and not state.get("back_node_escape_mode", False):
+                state["is_out_of_zone"] = False
+                is_m_out_of_zone = False
 
             if state.get("is_hunt_active", False) and not state.get("is_paused", False) and not is_in_town_or_death and not my_fsm_zone.startswith(("TOWN_MAINT", "DEATH", "BUFFING", "INV_CLEAN", "HK_HEAL", "CHAT_RECOVER")) and my_fsm_zone not in ["SHUTDOWN_WAIT", "EMERGENCY_TELEPORT_VERIFY", "BONDON5F_ESCAPE", "PORTAL_DIVE_6F_RUSH", "PORTAL_DIVE_6F_RUSH_WAIT"] and (is_party_zone_chk2 or is_solo_zone_mode) and is_m_out_of_zone and curr_map_pos and pc_graph and pc_graph.get("nodes"):
                 curr_target_str = str(state.get("current_target_node", ""))
@@ -18630,12 +18804,11 @@ def ai_commander_worker(target_pc):
 
                                 elif "사던" in dungeon_name or "silver" in dungeon_name.lower():
                                     is_veranda_test = ai_states.get(key, {}).pop("sadeon_test_from_veranda", False)
-                                    silver_bm_candidates = [
-                                        "qq/silver/silver333.png", "qq/silver/silver3.png", "qq/silver/silver4.png", "qq/silver/silver.png",
-                                        "qq/silver333.png", "qq/silver3.png", "qq/silver4.png", "qq/silver.png"
-                                    ]
-                                    if "2층" in dungeon_name:
-                                        silver_bm_candidates = ["qq/silver/silver222.png", "qq/silver/silver2.png", "qq/silver222.png", "qq/silver2.png"] + silver_bm_candidates
+                                    is_sadeon_2f = ("2층" in dungeon_name)
+                                    if is_sadeon_2f:
+                                        silver_bm_candidates = ["qq/silver/silver222.png"]
+                                    else:
+                                        silver_bm_candidates = ["qq/silver/silver333.png"]
 
                                     if is_veranda_test:
                                         dprint(key, "🧪 [사던 테스트 1: 베란다 ➔ 4층] 축순 텔레포트를 생략하고 현재 베란다 위치에서 3층 포탈 진입을 즉시 시작합니다!")
@@ -18697,10 +18870,13 @@ def ai_commander_worker(target_pc):
                                         send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
                                         wait_with_heal(g_val(0.2, 0.4))
 
-                                        # 4층 목표일 경우 3층 진입 즉시 3to4 모드로 작동하도록 선제 지정
+                                        ai_states[key]["entered_target_floor"] = False
+                                        ai_states[key]["dungeon_map_pos"] = None
+                                        # 4층 목표일 경우 3층 진입 즉시 3to4 모드로 작동, 2·3층 목표면 이전 잔여 오버라이드 제거
                                         if "4-" in dungeon_name or "4층" in dungeon_name or is_veranda_test:
                                             ai_states[key]["override_dungeon_name"] = "사던 3to4"
-                                            ai_states[key]["dungeon_map_pos"] = None
+                                        else:
+                                            ai_states[key].pop("override_dungeon_name", None)
 
                                         def find_silver3f_portal_on_screen():
                                             scr = latest_frames.get(key)
@@ -18710,7 +18886,8 @@ def ai_commander_worker(target_pc):
                                             sx2, sy2 = w_s - 80, int(h_s * 0.68)
                                             if sx2 <= sx1 or sy2 <= sy1: return None
                                             search_roi = scr[sy1:sy2, sx1:sx2]
-                                            for img_name in ["qq/silver/silver3f_portal.png", "qq/silver3f_portal.png"]:
+                                            portal_img_cands = ["qq/silver/silver2f_portal.png"] if is_sadeon_2f else ["qq/silver/silver3f_portal.png"]
+                                            for img_name in portal_img_cands:
                                                 if os.path.exists(img_name):
                                                     if img_name not in loaded_models:
                                                         bgra = cv2.imread(img_name, cv2.IMREAD_UNCHANGED)
@@ -18729,41 +18906,73 @@ def ai_commander_worker(target_pc):
                                                             return sx1 + max_loc[0] + tmpl["color"].shape[1]//2, sy1 + max_loc[1] + tmpl["color"].shape[0]//2
                                             return None
 
-                                        dprint(key, "▶ [사던 베란다 ➔ 3층 진입] silver3f_portal.png 매칭(1순위) + 미니맵 파란 포탈 추적(2순위) 가동!")
+                                        def get_sadeon_3f_portal_info():
+                                            """사던 베란다 미니맵에서 1시(2층 포탈) 및 바다 노이즈를 제외하고 3층 입구 파란 점만 추적"""
+                                            scr_p = latest_frames.get(key)
+                                            if scr_p is None:
+                                                return None, 999.0
+                                            h_s, w_s = scr_p.shape[:2]
+                                            if h_s < 125 or w_s < 140:
+                                                return None, 999.0
+                                            minimap_p = scr_p[0:125, 0:140]
+                                            hsv_p = cv2.cvtColor(minimap_p, cv2.COLOR_BGR2HSV)
+                                            mask_p = cv2.inRange(hsv_p, np.array([100, 100, 150]), np.array([130, 255, 255]))
+                                            contours_p, _ = cv2.findContours(mask_p, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                                            if not contours_p:
+                                                return None, 999.0
+
+                                            cand_pts = []
+                                            for c in contours_p:
+                                                area = cv2.contourArea(c)
+                                                bx, by, bw, bh = cv2.boundingRect(c)
+                                                # 포탈 점 크기만 허용 (바다/큰 파란 덩어리 노이즈 차단)
+                                                if 1.0 <= area <= 45.0 and bw <= 12 and bh <= 12:
+                                                    M = cv2.moments(c)
+                                                    if M["m00"] > 0:
+                                                        mx = M["m10"] / M["m00"]
+                                                        my = M["m01"] / M["m00"] + 2.0
+                                                        cand_pts.append((mx, my))
+
+                                            if not cand_pts:
+                                                return None, 999.0
+
+                                            # 파란 점이 2개 이상이면 1시(우상단)=2층 포탈이므로 항상 좌하단(mx - my 최소)을 3층 포탈로 확정
+                                            if len(cand_pts) >= 2:
+                                                chosen_mx, chosen_my = min(cand_pts, key=lambda pt: pt[0] - pt[1])
+                                            else:
+                                                chosen_mx, chosen_my = cand_pts[0]
+                                                # 1개뿐인데 1시 방향 원거리(2층 포탈 영역)라면 2층 오입장 방지를 위해 회피 신호 반환
+                                                if (chosen_mx - 70.0) > 22.0 and (chosen_my - 62.0) < -18.0:
+                                                    return "AVOID_2F", 999.0
+
+                                            dx_p = chosen_mx - 70.0
+                                            dy_p = chosen_my - 62.0
+                                            dist_p = math.hypot(dx_p, dy_p)
+                                            if dist_p <= 5.5:
+                                                return "ARRIVED", dist_p
+                                            return math.atan2(dy_p, dx_p), dist_p
+
+                                        dprint(key, "▶ [사던 베란다 ➔ 3층 진입] silver3_in + (485,172) 입구한정 판정 & 3층 전용 파란점 추적 가동!")
                                         door_found_and_entered = False
                                         global_start_t = time.time()
-                                        evade_flip = 1
                                         s_check_dng = "사던 2층" if "2층" in dungeon_name else ("사던 3to4" if ("4-" in dungeon_name or "4층" in dungeon_name or is_veranda_test) else "사던 3층")
                                         s3_assets_chk = get_pc_assets(s_check_dng)
                                         s3_gray_chk = s3_assets_chk.get("gray") if s3_assets_chk else None
 
+                                        S3_SPAWN_X, S3_SPAWN_Y = (479, 182) if is_sadeon_2f else (485, 172)
+                                        S3_SPAWN_RADIUS = 45.0
+                                        s3_text_streak = 0
+                                        s3_map_streak = 0
+                                        last_3f_angle = None
+                                        arrived_try_idx = 0
+
                                         while time.time() - global_start_t < 90.0:
                                             wait_with_heal(0.1)
 
-                                            # 1) 이미 3층 내부 미니맵 좌표가 잡혔거나, 화면에 베란다 포탈이 없고 3층 미니맵(silver3to4map.png)이 매칭되면 진입 확정!
-                                            if ai_states.get(key, {}).get("dungeon_map_pos") is not None:
-                                                dprint(key, "🚪 [사던 3층 진입 완료] 3층 미니맵 좌표 인식 성공!")
-                                                door_found_and_entered = True
-                                                break
-
-                                            if s3_gray_chk is not None and find_silver3f_portal_on_screen() is None:
-                                                scr_mm = latest_frames.get(key)
-                                                if scr_mm is not None and scr_mm.shape[0] >= 125 and scr_mm.shape[1] >= 140:
-                                                    try:
-                                                        mm_g = cv2.cvtColor(scr_mm[0:125, 0:140], cv2.COLOR_BGR2GRAY)
-                                                        cv2.circle(mm_g, (71, 63), 10, 255, -1)
-                                                        th_v = int(current_settings.get(key, {}).get("oak_thresh", 127))
-                                                        _, mm_bin = cv2.threshold(mm_g, th_v, 255, cv2.THRESH_BINARY)
-                                                        _, ref_bin = cv2.threshold(s3_gray_chk, th_v, 255, cv2.THRESH_BINARY)
-                                                        res_mm = cv2.matchTemplate(ref_bin, mm_bin, cv2.TM_CCOEFF_NORMED)
-                                                        if cv2.minMaxLoc(res_mm)[1] >= 0.45:
-                                                            dprint(key, "🚪 [사던 3층 진입 완료] 3층 미니맵 매칭 성공!")
-                                                            door_found_and_entered = True
-                                                            break
-                                                    except: pass
-
-                                            # 2) 좌측 하단 진입 텍스트(silver3_in.png) 확인
-                                            for in_img_p in ["qq/silver/silver3_in.png", "qq/silver3_in.png"]:
+                                            # 1) 1순위: 좌측 하단 진입 텍스트(silver3_in.png: '사막 던전 3층') 2회 연속 확인
+                                            in_candidates = ["qq/silver/silver2_in.png"] if is_sadeon_2f else ["qq/silver/silver3_in.png"]
+                                            text_matched_now = False
+                                            for in_img_p in in_candidates:
                                                 if os.path.exists(in_img_p):
                                                     scr_in = latest_frames.get(key)
                                                     if scr_in is not None:
@@ -18779,17 +18988,68 @@ def ai_commander_worker(target_pc):
                                                             s3_tmpl = loaded_models.get(in_img_p)
                                                             if s3_tmpl and s3_tmpl["color"] is not None:
                                                                 roi_gray = cv2.cvtColor(ui_check_roi, cv2.COLOR_BGR2GRAY)
-                                                                res = cv2.matchTemplate(roi_gray, s3_tmpl["color"], cv2.TM_CCOEFF_NORMED)
-                                                                if cv2.minMaxLoc(res)[1] >= 0.85:
-                                                                    dprint(key, "🚪 [사던 3층 진입 완료] 진입 텍스트(silver3_in) 포착!")
-                                                                    door_found_and_entered = True
-                                                                    break
+                                                                if roi_gray.shape[0] >= s3_tmpl["color"].shape[0] and roi_gray.shape[1] >= s3_tmpl["color"].shape[1]:
+                                                                    if s3_tmpl["mask"] is not None:
+                                                                        res = cv2.matchTemplate(roi_gray, s3_tmpl["color"], cv2.TM_CCORR_NORMED, mask=s3_tmpl["mask"])
+                                                                    else:
+                                                                        res = cv2.matchTemplate(roi_gray, s3_tmpl["color"], cv2.TM_CCOEFF_NORMED)
+                                                                    if cv2.minMaxLoc(res)[1] >= 0.85:
+                                                                        text_matched_now = True
+                                                                        break
                                                         except: pass
-                                            if door_found_and_entered:
-                                                break
 
-                                            # 3) 1순위: 화면에서 silver3f_portal.png 직접 찾아서 클릭
+                                            if text_matched_now:
+                                                s3_text_streak += 1
+                                                if s3_text_streak >= 2:
+                                                    dprint(key, "🚪 [사던 3층 진입 완료] 좌측 하단 지역명(silver3_in) 2연속 확인!")
+                                                    door_found_and_entered = True
+                                                    break
+                                                continue
+                                            else:
+                                                s3_text_streak = 0
+
+                                            # 2) 2순위(보조): 3층 입구 스폰 구역 (485, 172) 반경 45px 한정 미니맵 매칭 (0.55↑, 2회 연속)
                                             portal_scr_pos = find_silver3f_portal_on_screen()
+                                            map_matched_now = False
+                                            if s3_gray_chk is not None and portal_scr_pos is None:
+                                                scr_mm = latest_frames.get(key)
+                                                if scr_mm is not None and scr_mm.shape[0] >= 125 and scr_mm.shape[1] >= 140:
+                                                    try:
+                                                        mm_g = cv2.cvtColor(scr_mm[0:125, 0:140], cv2.COLOR_BGR2GRAY)
+                                                        cv2.circle(mm_g, (71, 63), 10, 255, -1)
+                                                        th_v = int(current_settings.get(key, {}).get("oak_thresh", 127))
+                                                        _, mm_bin = cv2.threshold(mm_g, th_v, 255, cv2.THRESH_BINARY)
+                                                        _, ref_bin = cv2.threshold(s3_gray_chk, th_v, 255, cv2.THRESH_BINARY)
+
+                                                        fh_s3, fw_s3 = ref_bin.shape[:2]
+                                                        pad_r = int(S3_SPAWN_RADIUS)
+                                                        rx1 = max(0, S3_SPAWN_X - 71 - pad_r)
+                                                        ry1 = max(0, S3_SPAWN_Y - 63 - pad_r)
+                                                        rx2 = min(fw_s3, S3_SPAWN_X + 69 + pad_r)
+                                                        ry2 = min(fh_s3, S3_SPAWN_Y + 62 + pad_r)
+                                                        if rx2 - rx1 < 140: rx1 = max(0, rx2 - 140)
+                                                        if ry2 - ry1 < 125: ry1 = max(0, ry2 - 125)
+                                                        ref_sub = ref_bin[ry1:ry2, rx1:rx2]
+                                                        if ref_sub.shape[0] >= 125 and ref_sub.shape[1] >= 140:
+                                                            res_mm = cv2.matchTemplate(ref_sub, mm_bin, cv2.TM_CCOEFF_NORMED)
+                                                            _, max_v_s3, _, max_l_s3 = cv2.minMaxLoc(res_mm)
+                                                            cand_mx = rx1 + max_l_s3[0] + 71
+                                                            cand_my = ry1 + max_l_s3[1] + 63
+                                                            if max_v_s3 >= 0.55 and math.hypot(cand_mx - S3_SPAWN_X, cand_my - S3_SPAWN_Y) <= S3_SPAWN_RADIUS:
+                                                                map_matched_now = True
+                                                    except: pass
+
+                                            if map_matched_now:
+                                                s3_map_streak += 1
+                                                if s3_map_streak >= 2:
+                                                    dprint(key, "🚪 [사던 3층 진입 완료] 입구 스폰 구역(485,172 ±45px) 3층 미니맵 2연속 매칭 성공!")
+                                                    door_found_and_entered = True
+                                                    break
+                                                continue
+                                            else:
+                                                s3_map_streak = 0
+
+                                            # 3) 1순위 진입 동작: 화면에서 silver3f_portal.png 직접 찾아서 클릭
                                             if portal_scr_pos is not None:
                                                 ptx, pty = portal_scr_pos
                                                 if key in ai_states: ai_states[key]["debug_door_pos"] = (ptx, pty)
@@ -18798,14 +19058,41 @@ def ai_commander_worker(target_pc):
                                                 wait_with_heal(g_val(1.2, 1.6))
                                                 continue
 
-                                            # 4) 2순위: 화면에 포탈이 안 보이면 미니맵 파란 포탈 마커 방향으로 이동
-                                            angle = get_minimap_marker_angle()
+                                            # 4) 2순위 진입 동작: 유저 가림 등으로 포탈 미발견 시 3층 전용 파란 점 추적
+                                            angle, p_dist = get_sadeon_3f_portal_info()
                                             if angle == "ARRIVED":
-                                                # 파란점 바로 앞인데 포탈 이미지가 가려진 경우 캐릭터 위쪽(12시~1시 동굴 입구 방향) 클릭
-                                                m_click_ack(400 + random.randint(-15, 15), 195 + random.randint(-10, 10), jx=3, jy=3, double=True)
+                                                # 포탈 바로 앞 도착 시: 직전 파란점 방향 ➔ 11시 ➔ 7시 ➔ 12시 ➔ 9시 순으로 입구 타격
+                                                fallback_angles = [math.radians(210.0), math.radians(150.0), math.radians(268.0), math.radians(181.0)]
+                                                if last_3f_angle is not None:
+                                                    probe_angles = [last_3f_angle] + fallback_angles
+                                                else:
+                                                    probe_angles = fallback_angles
+                                                use_ang = probe_angles[arrived_try_idx % len(probe_angles)]
+                                                arrived_try_idx += 1
+
+                                                enter_dist = g_val(38.0, 55.0)
+                                                etx = int(max(10, min(740, 400 + math.cos(use_ang) * enter_dist)))
+                                                ety = int(max(5, min(int(600 * 0.68), 245 + math.sin(use_ang) * (enter_dist * 0.85))))
+                                                dprint(key, f"🎯 [베란다 포탈 안착] 포탈 가림 대응 ({arrived_try_idx}차) ➔ 입구 방향({etx}, {ety}) 더블클릭!")
+                                                m_click_ack(etx, ety, jx=3, jy=3, double=True, pre_delay=g_val(0.08, 0.14))
                                                 wait_with_heal(g_val(1.0, 1.4))
+                                            elif angle == "AVOID_2F":
+                                                # 1시 2층 포탈만 보이는 위치면 7시~8시 방향(3층 입구 쪽)으로 이동
+                                                av_ang = math.radians(g_val(145.0, 160.0))
+                                                av_dist = g_val(100.0, 130.0)
+                                                cx_s = int(max(10, min(740, 400 + math.cos(av_ang) * av_dist)))
+                                                cy_s = int(max(5, min(int(600 * 0.68), 245 + math.sin(av_ang) * (av_dist * 0.85))))
+                                                if cx_s < 165 and cy_s < 150:
+                                                    if (165 - cx_s) < (150 - cy_s): cx_s = 165
+                                                    else: cy_s = 150
+                                                dprint(key, f"🧭 [2층 포탈 회피] 1시 포탈 무시 ➔ 7시 방향({cx_s}, {cy_s})으로 이동해 3층 입구를 탐색합니다.")
+                                                m_click_ack(cx_s, cy_s, jx=4, jy=4)
+                                                wait_with_heal(g_val(0.8, 1.2))
                                             elif angle is not None:
-                                                move_dist = g_val(120.0, 150.0)
+                                                last_3f_angle = angle
+                                                arrived_try_idx = 0
+                                                # 파란 점 거리에 비례한 이동 클릭 (절벽 너머 과클릭 비비기 방지)
+                                                move_dist = max(48.0, min(145.0, p_dist * 10.0))
                                                 raw_tx = int(400 + math.cos(angle) * move_dist)
                                                 raw_ty = int(245 + math.sin(angle) * (move_dist * 0.85))
                                                 cx_s = int(max(10, min(740, raw_tx)))
@@ -18813,7 +19100,7 @@ def ai_commander_worker(target_pc):
                                                 if cx_s < 165 and cy_s < 150:
                                                     if (165 - cx_s) < (150 - cy_s): cx_s = 165
                                                     else: cy_s = 150
-                                                dprint(key, f"🧭 [베란다 파란점 추적] 포탈 마커 방향({cx_s}, {cy_s})으로 접근합니다.")
+                                                dprint(key, f"🧭 [베란다 3층 파란점 추적] 거리:{p_dist:.1f}px ➔ ({cx_s}, {cy_s}) 접근 중!")
                                                 m_click_ack(cx_s, cy_s, jx=4, jy=4)
                                                 wait_with_heal(g_val(0.8, 1.2))
                                             else:
@@ -19278,9 +19565,12 @@ def ai_commander_worker(target_pc):
                             need_full = bool(state.get("need_full_buff", False))
 
                             dng_name_for_buff = settings.get("dungeon_name", "")
-                            if "수던" in dng_name_for_buff or "heine" in dng_name_for_buff.lower() or "본던" in dng_name_for_buff or "gludio" in dng_name_for_buff.lower() or "사던" in dng_name_for_buff or "silver" in dng_name_for_buff.lower():
+                            if "사던" in dng_name_for_buff or "silver" in dng_name_for_buff.lower():
+                                buff_threshold = 3600.0
+                                threshold_str = "60분(사던)"
+                            elif "수던" in dng_name_for_buff or "heine" in dng_name_for_buff.lower() or "본던" in dng_name_for_buff or "gludio" in dng_name_for_buff.lower():
                                 buff_threshold = 1200.0
-                                threshold_str = "20분(수던/본던/사던)"
+                                threshold_str = "20분(수던/본던)"
                             else:
                                 buff_threshold = 6600.0
                                 threshold_str = "1시간 50분(일반)"
@@ -23026,9 +23316,13 @@ def ai_commander_worker(target_pc):
             # 💡 [핵심 추가] 본던 2, 4, 5, 6, 7층 및 사던 4층은 솔플이더라도 Zone 이탈 방지 로직을 똑같이 적용합니다.
             dng_zone_chk = settings.get("dungeon_name", "")
             is_party_any_zone = settings.get("use_party_hunt", False) or settings.get("use_party_fixed", False)
+            is_sadeon_23f_all_zone = bool(settings.get("use_party_hunt", False) and active_dungeon in ("사던 2층", "사던 3층"))
             is_solo_zone_mode = ("본던 2-" in dng_zone_chk or "본던 4-" in dng_zone_chk or "본던 5-" in dng_zone_chk or "본던 6-" in dng_zone_chk or "본던 7-" in dng_zone_chk or "사던 4-" in dng_zone_chk) and not is_party_any_zone
 
-            if (is_party_any_zone or is_solo_zone_mode) and state.get("dungeon_map_pos") and pc_graph and pc_graph.get("nodes"):
+            if is_sadeon_23f_all_zone:
+                if not state.get("back_node_escape_mode", False):
+                    state["is_out_of_zone"] = False
+            elif (is_party_any_zone or is_solo_zone_mode) and state.get("dungeon_map_pos") and pc_graph and pc_graph.get("nodes"):
                 if state.get("target_fsm") != "BONDON5F_ESCAPE" and curr_time - state.get("zone_check_time", 0) > 1.0:
                     char_map_pos_for_zone = state.get("dungeon_map_pos")
                     my_zone_nodes = []
@@ -27708,6 +28002,9 @@ def ai_commander_worker(target_pc):
                                 with party_lock:
                                     for p_uid, p_data in global_invite_states.items():
                                         if str(p_data.get("invite_group", "선택안함")) == my_inv_grp_sb and p_uid != my_uid_sb:
+                                            p_dng_sb = p_data.get("override_dungeon_name") or p_data.get("dungeon_name", "")
+                                            if not _is_same_dungeon_family(active_dungeon, p_dng_sb):
+                                                continue
                                             recv_gap = curr_time - p_data.get("recv_time", 0)
                                             # 💡 매크로만 켜져 있고 자동사냥이 꺼진(hunt_active == False) 인원은 집결 대상에서 완전 제외
                                             if recv_gap < 60.0 and p_data.get("hunt_active", p_data.get("in_game", False)):
@@ -27806,6 +28103,9 @@ def ai_commander_worker(target_pc):
                             with party_lock:
                                 for p_uid, p_data in global_invite_states.items():
                                     if str(p_data.get("invite_group", "선택안함")) == my_inv_grp_sb and p_uid != my_uid_sb and curr_time - p_data.get("recv_time", 0) < 5.0:
+                                        p_dng_sb = p_data.get("override_dungeon_name") or p_data.get("dungeon_name", "")
+                                        if not _is_same_dungeon_family(active_dungeon, p_dng_sb):
+                                            continue
                                         if p_data.get("is_party_inviter", False):
                                             if p_data.get("party_buff_done", False):
                                                 leader_done = True
@@ -31127,7 +31427,7 @@ def ai_commander_worker(target_pc):
                                 # 💡 10px 내에 진입했거나 재시도 모드라면 gludio6_in.png / silver4_in.png 매 프레임 감시!
                                 if state.get("scan_6f_continuous", False) or state.get("waiting_for_6f_in", False) or state.get("portal_retry_mode", False):
                                     is_6f_entered = False
-                                    in_img_candidates = ["qq/silver/silver4_in.png", "qq/silver4_in.png"] if is_sadeon_dive else ["qq/gludio6_in.png"]
+                                    in_img_candidates = ["qq/silver/silver4_in.png"] if is_sadeon_dive else ["qq/gludio6_in.png"]
                                     for in_img_path in in_img_candidates:
                                         if os.path.exists(in_img_path):
                                             scr_6f = latest_frames.get(key)
@@ -31199,7 +31499,7 @@ def ai_commander_worker(target_pc):
                                     if is_next_floor_dive and not state.get("portal_retry_mode", False):
 
                                         def find_floor_portal_on_screen(is_sadeon_mode):
-                                            cand_imgs = ["qq/silver/silver4f_portal.png", "qq/silver4f_portal.png"] if is_sadeon_mode else ["qq/6f_portal.png"]
+                                            cand_imgs = ["qq/silver/silver4f_portal.png"] if is_sadeon_mode else ["qq/6f_portal.png"]
                                             search_roi = img_bgr[0:int(h*0.68), 0:740]
                                             for p_img_path in cand_imgs:
                                                 if os.path.exists(p_img_path):
@@ -31622,6 +31922,9 @@ def ai_commander_worker(target_pc):
                         with party_lock:
                             for p_uid, p_data in global_invite_states.items():
                                 if str(p_data.get("invite_group", "선택안함")) == my_inv_grp_pb and p_uid != my_uid_pb and (curr_time - p_data.get("recv_time", 0.0) <= 3.5):
+                                    p_dng_pb = p_data.get("override_dungeon_name") or p_data.get("dungeon_name", "")
+                                    if not _is_same_dungeon_family(active_dungeon, p_dng_pb):
+                                        continue
                                     if p_data.get("is_party_inviter", False):
                                         p_rank = (int(p_data.get("central_num", 99)), int(p_data.get("mini_num", 99)))
                                         p_calling = bool(p_data.get("req_party_buff", False) and p_data.get("in_game", False) and str(p_data.get("party_state", "")) not in ["TOWN", "MAINT", "SURVIVAL"])
@@ -31757,6 +32060,9 @@ def ai_commander_worker(target_pc):
                                                 (curr_time - p_data.get("recv_time", 0.0) <= 60.0) and
                                                 p_data.get("hunt_active", p_data.get("in_game", False))
                                             ):
+                                                p_dng_pb = p_data.get("override_dungeon_name") or p_data.get("dungeon_name", "")
+                                                if not _is_same_dungeon_family(active_dungeon, p_dng_pb):
+                                                    continue
                                                 same_grp_members.append(p_data)
 
                                     char_pos_chk = state.get("dungeon_map_pos")
@@ -31897,6 +32203,9 @@ def ai_commander_worker(target_pc):
                             inviter_cands = []
                             for p_uid, p_data in global_invite_states.items():
                                 if str(p_data.get("invite_group", "선택안함")) == my_inv_grp_pb and p_uid != my_uid_pb and (curr_time - p_data.get("recv_time", 0.0) <= 3.5):
+                                    p_dng_pb = p_data.get("override_dungeon_name") or p_data.get("dungeon_name", "")
+                                    if not _is_same_dungeon_family(active_dungeon, p_dng_pb):
+                                        continue
                                     if p_data.get("is_party_inviter", False):
                                         inviter_cands.append(p_data)
                             if inviter_cands:
@@ -33376,6 +33685,10 @@ def sync_gui_vars(schedule_next=True):
             if "party_mode" in v:
                 v["party_mode"].set(p_mode_val)
 
+            _active_dng_sync = (v["party_dungeon_name"].get() if (_use_hunt or _use_fixed) else v["dungeon_name"].get()).strip()
+            if _active_dng_sync in ("사던 2층", "사던 3층") and "invite_group" in v and v["invite_group"].get().strip() != "선택안함":
+                v["invite_group"].set("선택안함")
+
             poison_type_val = v["poison_type"].get()
             mptam_stop_val = sf(v, "mptam_stop_pct", 80.0)
 
@@ -34521,8 +34834,8 @@ for i, pc in enumerate(MINI_PCS):
     BONG_PLAN_FILE = "optimal_bong_plan.txt"
     BONG_PLAN_BACKUP_FILE = "optimal_bong_plan_backup.txt"
 
-    def _collect_all_active_bong_units():
-        """1~13번 전체 중앙컴에서 사냥 버튼이 켜진(인증 중 포함) '본던' 가용 캐릭터만 수집합니다. (8-3은 땜빵으로 자동 분류)"""
+    def _collect_all_active_bong_units(bong_only=True):
+        """1~13번 전체 중앙컴에서 사냥 버튼이 켜진(인증 중 포함) 가용 캐릭터를 수집합니다. (bong_only=True: 본던 전용 / False: 전 사냥터)"""
         now_t = time.time()
         units = {}
 
@@ -34543,7 +34856,7 @@ for i, pc in enumerate(MINI_PCS):
             res_my_inv = str(my_st.get("reserved_next_inv_grp") or "").strip()
             ovr_my_dng = str(my_st.get("override_dungeon_name") or "").strip()
             chk_my_dng = res_my_dng or actual_my_dng
-            if "본던" in chk_my_dng or "gludio" in chk_my_dng.lower():
+            if (not bong_only) or ("본던" in chk_my_dng or "gludio" in chk_my_dng.lower()):
                 is_forced_sub_me = (my_c_int == 8 and my_m_int == 3)
                 is_sub_me = bool(globals().get("IS_SUB_CHAR_MODE", False)) or is_forced_sub_me
                 units[my_uid] = {
@@ -34570,8 +34883,7 @@ for i, pc in enumerate(MINI_PCS):
                     res_p_inv = str(p_info.get("reserved_next_inv_grp") or "").strip()
                     ovr_p_dng = str(p_info.get("override_dungeon_name") or "").strip()
                     chk_p_dng = res_p_dng or actual_p_dng
-                    # 개미굴, 수던 등 본던이 아닌 타 사냥터 캐릭터는 본던 배치에서 자동 제외
-                    if "본던" not in chk_p_dng and "gludio" not in chk_p_dng.lower():
+                    if bong_only and ("본던" not in chk_p_dng and "gludio" not in chk_p_dng.lower()):
                         continue
                     c_i = int(p_info.get("central_num", 1))
                     m_i = int(p_info.get("mini_num", 1))
@@ -34897,13 +35209,13 @@ for i, pc in enumerate(MINI_PCS):
         now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
         lines = [
-            "==========================================================================",
+            "==============================================================================",
             f" [{title_label}] {now_str} (총 {len(units)}명 | 본케:{mains_cnt} / 땜빵:{subs_cnt} / 팟바람:{winds_cnt})",
             " * 수정법: 맨 앞 [사냥터]나 [초대조]만 고친 뒤 저장(Ctrl+S) -> [🚀수동반영] 클릭",
             " * 주의  : 모든 중앙컴(1~12번)에 최신 코드가 실행 중이어야 전체 인원/땜빵이 집계됩니다.",
-            "==========================================================================",
-            " 사냥터 | 초대조 | 컴번호 (케릭명)      | 구분   | 상태",
-            "--------------------------------------------------------------------------"
+            "==============================================================================",
+            " 사냥터     | 초대조 | 컴번호 (케릭명)      | 구분   | 상태",
+            "------------------------------------------------------------------------------"
         ]
 
         group_sections = [
@@ -34919,10 +35231,22 @@ for i, pc in enumerate(MINI_PCS):
             ("10조 6층파티 (6-6, 6-7)",    ["본던 6-6", "본던 6-7"]),
         ]
 
+        if is_current_view:
+            group_sections.extend([
+                ("본던 기타 구역", [f"본던 2-{i}" for i in range(1, 11)] + ["본던 3층"] + [f"본던 4-{i}" for i in range(1, 16)] + ["본던 5-14", "본던 5-15"] + [f"본던 6-{i}" for i in (2, 8, 9, 10, 11, 12, 13, 15)]),
+                ("사던 2층",      ["사던 2층"]),
+                ("사던 3층",      ["사던 3층"]),
+                ("사던 4층",      [f"사던 4-{i}" for i in range(1, 16)]),
+                ("수던",          [f"수던{i}-{j}" for i in range(1, 17) for j in (1, 2)]),
+                ("개미굴",        [f"개미굴 {f}층" for f in range(1, 9)]),
+                ("기란 던전",     ["기란 1층", "기란 2층"]),
+                ("오크의 땅",     [f"오땅-{s}" for s in ["봄", "여름", "가을", "겨울"]]),
+            ])
+
         covered_zones = {z for _, z_list in group_sections for z in z_list}
         extra_zones = sorted([z for z in assigned_zone_members.keys() if z not in covered_zones and assigned_zone_members.get(z)])
         if extra_zones:
-            group_sections.append(("기타 본던 구역", extra_zones))
+            group_sections.append(("기타 사냥터" if is_current_view else "기타 본던 구역", extra_zones))
 
         for grp_title, z_list in group_sections:
             grp_rows = []
@@ -34935,7 +35259,7 @@ for i, pc in enumerate(MINI_PCS):
             lines.append(f"\n■ [{grp_title}] (배정 {len(grp_rows)}명)")
             for z, uid in grp_rows:
                 u = unit_map[uid]
-                short_z = z.replace("본던 ", "").strip()
+                disp_z = z.replace("본던 ", "").strip() if z.startswith("본던 ") else z
                 inv_g = u["curr_inv"] if is_current_view else zone_to_inv.get(z, "선택안함")
                 inv_str = f"{inv_g}조" if inv_g not in ("선택안함", "", "솔플", "없음") else "솔플"
                 id_name_str = f"{u['short_id']} ({u['char_name']})" if u["char_name"] else u["short_id"]
@@ -34947,11 +35271,13 @@ for i, pc in enumerate(MINI_PCS):
 
                 if is_current_view:
                     if res_dng and res_dng != u["curr_dng"]:
-                        res_short = res_dng.replace("본던 ", "").strip()
+                        res_disp = res_dng.replace("본던 ", "").strip() if res_dng.startswith("본던 ") else res_dng
                         res_inv_txt = f"/{res_inv}조" if res_inv not in ("", "선택안함", "솔플", "없음") else ("/솔플" if res_inv == "선택안함" else "")
-                        move_str = f"현재:{short_z} (다음정비시 ➔ {res_short}{res_inv_txt} 이동예정)"
+                        move_str = f"현재:{disp_z} (다음정비시 ➔ {res_disp}{res_inv_txt} 이동예정)"
                     elif ovr_dng == "본던 5to6":
-                        move_str = f"현재배치 (5➔6층 계단이동중 ➔ {short_z})"
+                        move_str = f"현재배치 (5➔6층 계단이동중 ➔ {disp_z})"
+                    elif ovr_dng == "사던 3to4":
+                        move_str = f"현재배치 (3➔4층 포탈이동중 ➔ {disp_z})"
                     else:
                         move_str = "현재배치"
                 else:
@@ -34964,17 +35290,17 @@ for i, pc in enumerate(MINI_PCS):
                             move_str = "유지"
                     else:
                         if res_dng == z:
-                            move_str = f"이동 ({curr_short} -> {short_z} | 다음정비시 이동예정)"
+                            move_str = f"이동 ({curr_short} -> {disp_z} | 다음정비시 이동예정)"
                         else:
-                            move_str = f"이동 ({curr_short} -> {short_z})"
+                            move_str = f"이동 ({curr_short} -> {disp_z})"
 
-                col1 = _pad_kor(short_z, 5)
+                col1 = _pad_kor(disp_z, 10)
                 col2 = _pad_kor(inv_str, 4)
                 col3 = _pad_kor(id_name_str, 18)
                 col4 = _pad_kor(role_str, 6)
                 lines.append(f"  {col1} | {col2} | {col3} | {col4} | {move_str}")
 
-        lines.append("\n==========================================================================")
+        lines.append("\n==============================================================================")
 
         with open(BONG_PLAN_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
@@ -34986,8 +35312,8 @@ for i, pc in enumerate(MINI_PCS):
             pass
 
     def generate_optimal_bong_plan_file():
-        """최적 라인배치도를 계산하여 메모장으로 생성합니다."""
-        units = _collect_all_active_bong_units()
+        """본던 전용 최적 라인배치도를 계산하여 메모장으로 생성합니다."""
+        units = _collect_all_active_bong_units(bong_only=True)
         if not units:
             messagebox.showwarning("가용 인원 없음", "현재 본던 사냥 중이거나 가동 중인 캐릭터가 없습니다.")
             return
@@ -34995,19 +35321,19 @@ for i, pc in enumerate(MINI_PCS):
         _write_and_open_bong_plan_text("본던 최적 배치표", assigned_zone_members, zone_to_inv, unit_map, units, is_current_view=False)
 
     def generate_current_bong_plan_file():
-        """현재 가동 중인 캐릭터들의 실시간 라인배치도를 메모장으로 생성합니다. (수정 후 수동반영 가능)"""
-        units = _collect_all_active_bong_units()
+        """모든 사냥터에서 가동 중인 캐릭터들의 실시간 라인배치도를 메모장으로 생성합니다. (수정 후 수동반영 가능)"""
+        units = _collect_all_active_bong_units(bong_only=False)
         if not units:
-            messagebox.showwarning("가용 인원 없음", "현재 본던 사냥 중이거나 가동 중인 캐릭터가 없습니다.")
+            messagebox.showwarning("가용 인원 없음", "현재 사냥 가동 중인 캐릭터가 없습니다.")
             return
         assigned_zone_members = {}
         zone_to_inv = {}
         unit_map = {u["uid"]: u for u in units}
         for u in units:
-            z = u["curr_dng"] if u["curr_dng"].startswith("본던") else f"본던 {u['curr_dng']}"
+            z = _normalize_plan_dungeon_name(u["curr_dng"]) or u["curr_dng"]
             assigned_zone_members.setdefault(z, []).append(u["uid"])
             zone_to_inv[z] = u["curr_inv"]
-        _write_and_open_bong_plan_text("본던 현재 라인배치도", assigned_zone_members, zone_to_inv, unit_map, units, is_current_view=True)
+        _write_and_open_bong_plan_text("전체 사냥터 현재 라인배치도", assigned_zone_members, zone_to_inv, unit_map, units, is_current_view=True)
 
     def _resolve_bong_inv_grp_by_zone(dng_name, zone_counts, fallback_inv="선택안함"):
         """사냥터 이름을 기준으로 지정된 파티(초대조) 번호를 자동 산출합니다."""
@@ -35021,6 +35347,9 @@ for i, pc in enumerate(MINI_PCS):
             "본던 6-4": "8",
             "본던 6-5": "9",
             "본던 6-6": "10", "본던 6-7": "10",
+            **{f"사던 4-{i}": str(i) for i in range(1, 11)},
+            "사던 2층": "선택안함",
+            "사던 3층": "선택안함",
         }
         if dng_name in z_fixed_map:
             return z_fixed_map[dng_name]
@@ -35047,6 +35376,7 @@ for i, pc in enumerate(MINI_PCS):
                 raw_lines = []
                 parsed_entries = []
                 zone_counts = {}
+                live_units_map = {u["uid"]: u for u in _collect_all_active_bong_units(bong_only=False)}
 
                 with open(BONG_PLAN_FILE, "r", encoding="utf-8") as f:
                     raw_lines = f.readlines()
@@ -35062,14 +35392,19 @@ for i, pc in enumerate(MINI_PCS):
                     if len(parts) < 3:
                         continue
 
-                    # 1) 신형 표 양식: 5-1 | 1조 | 10-4 (인트당) | ...
+                    # 1) 신형 표 양식: 5-1 / 사던 4-1 | 1조 | 10-4 (인트당) | ...
                     m_id_col2 = re.match(r'^(\d+)-(?:미니)?(\d+)', parts[2])
                     if m_id_col2:
                         c_part, m_part = m_id_col2.group(1), m_id_col2.group(2)
                         uid_norm = f"{c_part}-미니{m_part}"
+                        u_live_pre = live_units_map.get(uid_norm)
+                        curr_live_dng = u_live_pre["curr_dng"] if u_live_pre else ""
 
                         raw_z = parts[0].replace("사냥터:", "").strip()
-                        dng_val = raw_z if raw_z.startswith("본던") else f"본던 {raw_z}"
+                        dng_val = _normalize_plan_dungeon_name(raw_z, curr_live_dng)
+                        if dng_val not in DUNGEON_ASSETS:
+                            dprint(TARGET_PC_KEY, f"⚠️ [메모장 오타 스킵] {uid_norm}의 사냥터 '{raw_z}' ➔ '{dng_val}' 미존재!")
+                            continue
 
                         raw_inv = parts[1].replace("초대조:", "").replace("조", "").strip()
                         fb_inv = "선택안함" if raw_inv in ("솔플", "없음", "선택안함", "0", "-") else raw_inv
@@ -35077,20 +35412,23 @@ for i, pc in enumerate(MINI_PCS):
                         # 현재배치 메모장에서 사냥터 칸을 건드리지 않은 예약 캐릭터는 기존 이동 예약을 그대로 유지
                         status_col = parts[4] if len(parts) >= 5 else ""
                         planned_dng_orig = ""
-                        m_res = re.search(r'현재\s*:\s*([^\s(]+).*?다음정비시\s*(?:➔|->)?\s*([0-9]+-[0-9]+)', status_col)
+                        m_res = re.search(r'현재\s*:\s*([^(\n]+?)\s*\(다음정비시\s*(?:➔|->)?\s*([^/\n)]+?)(?:/[^\n)]*)?\s*이동예정\)', status_col)
                         if m_res:
-                            orig_short_z = m_res.group(1).replace("본던", "").strip()
-                            res_short_z = m_res.group(2).strip()
-                            curr_short_z = dng_val.replace("본던 ", "").strip()
-                            planned_dng_orig = f"본던 {orig_short_z}"
-                            if curr_short_z == orig_short_z:
-                                dng_val = f"본던 {res_short_z}"
+                            orig_dng_norm = _normalize_plan_dungeon_name(m_res.group(1).strip(), curr_live_dng)
+                            res_dng_norm = _normalize_plan_dungeon_name(m_res.group(2).strip(), curr_live_dng)
+                            planned_dng_orig = orig_dng_norm
+                            if dng_val == orig_dng_norm and res_dng_norm in DUNGEON_ASSETS:
+                                dng_val = res_dng_norm
                             else:
-                                parts[4] = f"수동변경 ({orig_short_z} -> {curr_short_z})"
+                                o_disp = orig_dng_norm.replace("본던 ", "").strip() if orig_dng_norm.startswith("본던 ") else orig_dng_norm
+                                c_disp = dng_val.replace("본던 ", "").strip() if dng_val.startswith("본던 ") else dng_val
+                                parts[4] = f"수동변경 ({o_disp} -> {c_disp})"
                         else:
-                            m_move = re.search(r'(?:->|➔)\s*([0-9]+-[0-9]+)', status_col)
+                            m_move = re.search(r'(?:->|➔)\s*([^|\n)]+)', status_col)
                             if m_move:
-                                planned_dng_orig = f"본던 {m_move.group(1).strip()}"
+                                cand_m = _normalize_plan_dungeon_name(m_move.group(1).strip(), curr_live_dng)
+                                if cand_m in DUNGEON_ASSETS:
+                                    planned_dng_orig = cand_m
 
                         zone_counts[dng_val] = zone_counts.get(dng_val, 0) + 1
                         parsed_entries.append((line_idx, uid_norm, dng_val, fb_inv, parts, planned_dng_orig))
@@ -35100,14 +35438,16 @@ for i, pc in enumerate(MINI_PCS):
                     m_old = re.search(r'^(\d+-(?:미니\d+|\d+))\s*\|\s*사냥터\s*:\s*([^|]+)\|\s*초대조\s*:\s*([^|]+)', line)
                     if m_old:
                         uid_raw = m_old.group(1).strip()
-                        dng_val = m_old.group(2).strip()
-                        if not dng_val.startswith("본던"):
-                            dng_val = f"본던 {dng_val}"
+                        c_part, m_part = uid_raw.split("-", 1)
+                        uid_norm = f"{c_part}-미니{m_part}" if not m_part.startswith("미니") else uid_raw
+                        u_live_pre = live_units_map.get(uid_norm)
+                        curr_live_dng = u_live_pre["curr_dng"] if u_live_pre else ""
+                        dng_val = _normalize_plan_dungeon_name(m_old.group(2).strip(), curr_live_dng)
+                        if dng_val not in DUNGEON_ASSETS:
+                            continue
                         fb_inv = m_old.group(3).replace("조", "").strip()
                         if fb_inv in ("없음", "솔플", "선택안함", "0", "-"):
                             fb_inv = "선택안함"
-                        c_part, m_part = uid_raw.split("-", 1)
-                        uid_norm = f"{c_part}-미니{m_part}" if not m_part.startswith("미니") else uid_raw
 
                         zone_counts[dng_val] = zone_counts.get(dng_val, 0) + 1
                         parsed_entries.append((line_idx, uid_norm, dng_val, fb_inv, None, ""))
@@ -35117,10 +35457,9 @@ for i, pc in enumerate(MINI_PCS):
                     d_len = sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1 for ch in s)
                     return s + (" " * max(0, width - d_len))
 
-                live_units_map = {u["uid"]: u for u in _collect_all_active_bong_units()}
                 file_updated = False
                 for line_idx, uid_norm, dng_val, fb_inv, parts, planned_dng_orig in parsed_entries:
-                    # 💡 메모장에서 사냥터만 바꿨다면 새 사냥터 기준 조 번호로 자동 변환, 초대조를 직접 수정했다면 수동 변경값 존중!
+                    # 💡 본던은 사냥터만 바꿨을 때 새 사냥터 기준 조 번호로 자동 변환, 타 사냥터나 수동 조 변경값은 그대로 존중!
                     u_live = live_units_map.get(uid_norm)
                     base_dng = planned_dng_orig or (u_live["curr_dng"] if u_live else "")
                     dng_changed = bool(base_dng and dng_val != base_dng)
@@ -35128,7 +35467,9 @@ for i, pc in enumerate(MINI_PCS):
                     live_inv = u_live["curr_inv"] if u_live else ""
 
                     default_zone_inv = _resolve_bong_inv_grp_by_zone(dng_val, zone_counts, fallback_inv=fb_inv)
-                    if dng_changed and (fb_inv == orig_default_inv or fb_inv == live_inv):
+                    if dng_val in ("사던 2층", "사던 3층"):
+                        auto_inv = "선택안함"
+                    elif dng_changed and (fb_inv == orig_default_inv or fb_inv == live_inv):
                         if u_live and u_live.get("reserved_dng") == dng_val and u_live.get("reserved_inv"):
                             auto_inv = u_live["reserved_inv"]
                         else:
@@ -35138,11 +35479,11 @@ for i, pc in enumerate(MINI_PCS):
                     assign_map[uid_norm] = {"dng": dng_val, "inv_grp": auto_inv}
 
                     if parts is not None and len(parts) >= 5:
-                        short_z = dng_val.replace("본던 ", "").strip()
+                        disp_z = dng_val.replace("본던 ", "").strip() if dng_val.startswith("본던 ") else dng_val
                         inv_str = f"{auto_inv}조" if auto_inv != "선택안함" else "솔플"
                         if parts[1] != inv_str:
                             file_updated = True
-                            col1 = _pad_k(short_z, 5)
+                            col1 = _pad_k(disp_z, 10)
                             col2 = _pad_k(inv_str, 4)
                             col3 = _pad_k(parts[2], 18)
                             col4 = _pad_k(parts[3], 6)
