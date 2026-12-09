@@ -13569,6 +13569,159 @@ def ai_commander_worker(target_pc):
                                     raycast_debug_queues[key].put_nowait(enlarged_vis)
                                 except Exception: pass
 
+                # 🚀 [사던 3to4 전용 4층 진입 독립 감시기] 본던 무수정 / silver4_in vs silver3_num 상대비교 + 4층 미니맵 백업
+                if (
+                    state.get("override_dungeon_name") == "사던 3to4" and
+                    state.get("is_hunt_active", False) and
+                    not state.get("is_paused", False) and
+                    active_manual_target != key and
+                    not str(state.get("target_fsm", "")).startswith(("TOWN_MAINT", "DEATH", "CERTI_", "BUFFING", "INV_CLEAN", "HK_HEAL_", "CHAT_RECOVER", "F1_INIT")) and
+                    state.get("target_fsm") not in ("EMERGENCY_TELEPORT_VERIFY", "SHUTDOWN_WAIT", "PORTAL_DIVE_6F_RUSH", "PORTAL_DIVE_6F_RUSH_WAIT")
+                ):
+                    is_s4_confirmed = False
+                    s4_confirm_reason = ""
+
+                    # 1순위: qq/silver/silver4_in.png('4층') vs qq/silver/silver3_num.png('3층') 상대 비교 (2프레임 연속)
+                    s4_in_path = "qq/silver/silver4_in.png"
+                    s3_num_path = "qq/silver/silver3_num.png"
+                    if os.path.exists(s4_in_path):
+                        c_y1, c_y2 = max(0, min(h, 420)), max(0, min(h, 485))
+                        c_x1, c_x2 = max(0, min(w, globals().get("ANT_IN_X1", 0))), max(0, min(w, globals().get("ANT_IN_X2", 150)))
+                        if c_x2 > c_x1 and c_y2 > c_y1:
+                            try:
+                                def _load_sadeon_in_tmpl(p_path):
+                                    if not os.path.exists(p_path):
+                                        return None
+                                    mtime_p = os.path.getmtime(p_path)
+                                    ck = f"sadeon4f_cmp_{p_path}"
+                                    cached_p = loaded_models.get(ck)
+                                    if not cached_p or cached_p.get("mtime") != mtime_p:
+                                        with open(p_path, "rb") as _f:
+                                            _arr = np.asarray(bytearray(_f.read()), dtype=np.uint8)
+                                        _bgra = cv2.imdecode(_arr, cv2.IMREAD_UNCHANGED)
+                                        if _bgra is not None:
+                                            if len(_bgra.shape) == 3 and _bgra.shape[2] == 4:
+                                                cached_p = {"color": cv2.cvtColor(_bgra[:, :, :3], cv2.COLOR_BGR2GRAY), "mask": _bgra[:, :, 3], "mtime": mtime_p}
+                                            else:
+                                                _g = cv2.cvtColor(_bgra, cv2.COLOR_BGR2GRAY) if len(_bgra.shape) == 3 else _bgra
+                                                cached_p = {"color": _g, "mask": None, "mtime": mtime_p}
+                                        else:
+                                            cached_p = None
+                                        loaded_models[ck] = cached_p
+                                    return cached_p
+
+                                def _match_sadeon_gray(roi_g, tmpl_d):
+                                    if not tmpl_d or tmpl_d.get("color") is None:
+                                        return 0.0
+                                    t_c = tmpl_d["color"]
+                                    if roi_g.shape[0] < t_c.shape[0] or roi_g.shape[1] < t_c.shape[1]:
+                                        return 0.0
+                                    if tmpl_d.get("mask") is not None:
+                                        r_m = cv2.matchTemplate(roi_g, t_c, cv2.TM_CCORR_NORMED, mask=tmpl_d["mask"])
+                                    else:
+                                        r_m = cv2.matchTemplate(roi_g, t_c, cv2.TM_CCOEFF_NORMED)
+                                    _, mv, _, _ = cv2.minMaxLoc(r_m)
+                                    return 0.0 if (np.isnan(mv) or np.isinf(mv)) else float(mv)
+
+                                tmpl_s4 = _load_sadeon_in_tmpl(s4_in_path)
+                                tmpl_s3 = _load_sadeon_in_tmpl(s3_num_path)
+                                if tmpl_s4 and tmpl_s4.get("color") is not None:
+                                    roi_gray4 = cv2.cvtColor(img_bgr[c_y1:c_y2, c_x1:c_x2], cv2.COLOR_BGR2GRAY)
+                                    score_4 = _match_sadeon_gray(roi_gray4, tmpl_s4)
+
+                                    if tmpl_s3 and tmpl_s3.get("color") is not None:
+                                        score_3 = _match_sadeon_gray(roi_gray4, tmpl_s3)
+                                        is_s4_win = (score_4 >= 0.84) and ((score_4 - score_3) >= 0.04)
+                                        reason_txt_s4 = f"silver4_in 상대비교(4층:{score_4*100:.1f}% vs 3층:{score_3*100:.1f}%)"
+                                    else:
+                                        is_s4_win = (score_4 >= 0.96)
+                                        reason_txt_s4 = f"silver4_in 단독매칭({score_4*100:.1f}%)"
+
+                                    if is_s4_win:
+                                        state["sadeon4f_in_streak"] = state.get("sadeon4f_in_streak", 0) + 1
+                                        if state["sadeon4f_in_streak"] >= 2:
+                                            is_s4_confirmed = True
+                                            s4_confirm_reason = reason_txt_s4
+                                    else:
+                                        state["sadeon4f_in_streak"] = 0
+                            except Exception:
+                                pass
+
+                    # 2순위(백업): 텍스트가 가려져도 3층 미니맵 1.5초↑ 끊김 시 4층 지도(silver4map)가 55%↑ & 3층 지도보다 +8%p↑ (2연속)
+                    if not is_s4_confirmed and state.get("dungeon_map_pos") is None and minimap_bgr is not None:
+                        map_lost_t = state.get("map_lost_time", 0.0)
+                        if map_lost_t > 0.0 and (curr_time - map_lost_t >= 1.5) and curr_time >= state.get("next_s4_map_chk", 0.0):
+                            state["next_s4_map_chk"] = curr_time + 0.4
+                            try:
+                                s4_target_dng = gui_target_dungeon if ("사던 4" in gui_target_dungeon) else "사던 4-1"
+                                s4_assets_chk = get_pc_assets(s4_target_dng)
+                                s4_gray_chk = s4_assets_chk.get("gray") if s4_assets_chk else None
+                                if s4_gray_chk is not None and minimap_bgr.shape[0] >= 125 and minimap_bgr.shape[1] >= 140:
+                                    mm_g4 = cv2.cvtColor(minimap_bgr[0:125, 0:140], cv2.COLOR_BGR2GRAY)
+                                    cv2.circle(mm_g4, (71, 63), 10, 255, -1)
+                                    th_v4 = int(settings.get("oak_thresh", 127))
+                                    _, mm_bin4 = cv2.threshold(mm_g4, th_v4, 255, cv2.THRESH_BINARY)
+                                    _, ref4_bin = cv2.threshold(s4_gray_chk, th_v4, 255, cv2.THRESH_BINARY)
+                                    if cv2.countNonZero(mm_bin4) >= 600 and ref4_bin.shape[0] >= 125 and ref4_bin.shape[1] >= 140:
+                                        res_m4 = cv2.matchTemplate(ref4_bin, mm_bin4, cv2.TM_CCOEFF_NORMED)
+                                        _, max_v_m4, _, _ = cv2.minMaxLoc(res_m4)
+                                        max_v_m4 = 0.0 if (np.isnan(max_v_m4) or np.isinf(max_v_m4)) else float(max_v_m4)
+
+                                        max_v_m3 = 0.0
+                                        if pc_map_gray is not None and pc_map_gray.shape[0] >= 125 and pc_map_gray.shape[1] >= 140:
+                                            _, ref3_bin = cv2.threshold(pc_map_gray, th_v4, 255, cv2.THRESH_BINARY)
+                                            res_m3 = cv2.matchTemplate(ref3_bin, mm_bin4, cv2.TM_CCOEFF_NORMED)
+                                            _, mv3, _, _ = cv2.minMaxLoc(res_m3)
+                                            max_v_m3 = 0.0 if (np.isnan(mv3) or np.isinf(mv3)) else float(mv3)
+
+                                        if max_v_m4 >= 0.55 and (max_v_m4 - max_v_m3) >= 0.08:
+                                            state["sadeon4f_map_streak"] = state.get("sadeon4f_map_streak", 0) + 1
+                                            if state["sadeon4f_map_streak"] >= 2:
+                                                is_s4_confirmed = True
+                                                s4_confirm_reason = f"4층 미니맵 백업(4층:{max_v_m4*100:.1f}% vs 3층:{max_v_m3*100:.1f}%)"
+                                        else:
+                                            state["sadeon4f_map_streak"] = 0
+                            except Exception:
+                                pass
+                    elif state.get("dungeon_map_pos") is not None:
+                        state["sadeon4f_map_streak"] = 0
+
+                    if is_s4_confirmed:
+                        dprint(key, f"🎉 [사던 4층 진입 확정] {s4_confirm_reason}! 3to4 해제 후 4층 입구 돌격 및 내 Zone 이동을 시작합니다!")
+                        state.pop("override_dungeon_name", None)
+                        state["entered_target_floor"] = True
+                        state["is_out_of_zone"] = True
+                        state["zone_check_time"] = 0.0
+                        state["dungeon_map_pos"] = None
+                        state["dungeon_last_map_pos"] = None
+                        state["last_full_scan_time"] = 0.0
+                        state["dungeon_global_path"] = []
+                        state["current_target_node"] = None
+                        state["scan_6f_continuous"] = False
+                        state["waiting_for_6f_in"] = False
+                        state["portal_retry_mode"] = False
+                        state["portal_entry_start_time"] = 0
+                        state["sadeon_step_try_cnt"] = 0
+                        state["sadeon_on_spot_timer_reset"] = False
+                        state["is_mptam_mode"] = False
+                        state["mptam_standby_guard"] = False
+                        state["sadeon4f_in_streak"] = 0
+                        state["sadeon4f_map_streak"] = 0
+                        clear_movements_only(pico_queues[key])
+                        if state.get("sweep_active", False):
+                            pico_queues[key].put({"action": "SWEEP_STOP"})
+                            state["sweep_active"] = False
+                        state["is_attacking"] = False
+                        state["arrow_is_firing"] = False
+                        state["has_fired_arrow"] = False
+                        state["is_pulling"] = False
+                        state["portal_tele_grace_time"] = max(state.get("portal_tele_grace_time", 0.0), curr_time + 5.0)
+                        state["target_fsm"] = "PORTAL_DIVE_6F_RUSH"
+                        state["cooldown"] = curr_time + 0.25
+                else:
+                    state["sadeon4f_in_streak"] = 0
+                    state["sadeon4f_map_streak"] = 0
+
             is_manual_mode = (active_manual_target == key)
             is_paused_mode = state.get("is_paused", False)
 
@@ -18965,9 +19118,20 @@ def ai_commander_worker(target_pc):
                                         s3_map_streak = 0
                                         last_3f_angle = None
                                         arrived_try_idx = 0
+                                        s3_60s_alerted = False
+                                        veranda_timeout_sec = 90.0 if is_sadeon_2f else 180.0
 
-                                        while time.time() - global_start_t < 90.0:
+                                        while time.time() - global_start_t < veranda_timeout_sec:
                                             wait_with_heal(0.1)
+
+                                            if not is_sadeon_2f and not s3_60s_alerted and (time.time() - global_start_t >= 60.0):
+                                                s3_60s_alerted = True
+                                                report_alert_to_cc(
+                                                    key, "SADEON_3F_FAIL", "사던3층진입 실패",
+                                                    f"[{dungeon_name}] 베란다 3층 진입 60초 초과 실패 (진입 재시도 지속 / 180초 경과 시 던전책 직행)",
+                                                    force=True
+                                                )
+                                                dprint(key, "🚨 [사던3층진입 실패 - 60초 경과] 관제소 보고 완료! 180초까지 3층 진입 시도를 지속합니다.")
 
                                             # 1) 1순위: 좌측 하단 진입 텍스트(silver3_in.png: '사막 던전 3층') 2회 연속 확인
                                             in_candidates = ["qq/silver/silver2_in.png"] if is_sadeon_2f else ["qq/silver/silver3_in.png"]
@@ -19125,16 +19289,369 @@ def ai_commander_worker(target_pc):
                                             send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
                                             ai_states[key]["cooldown"] = time.time() + 1.0
                                         else:
-                                            retry_cnt = ai_states.get(key, {}).get("reentry_retry_cnt", 0) + 1
-                                            ai_states[key]["reentry_retry_cnt"] = retry_cnt
-                                            if retry_cnt > 3:
-                                                send_keyboard_key(p_serial, p_lock, 201, 1, is_manual=True); time.sleep(0.05); send_keyboard_key(p_serial, p_lock, 201, 0, is_manual=True)
+                                            if is_sadeon_2f:
+                                                dprint(key, "⚠️ [사던 2층 베란다 진입 실패] 2층 포탈 진입 실패로 귀환(F8) 후 재정비합니다.")
+                                                send_keyboard_key(p_serial, p_lock, 201, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 201, 0, is_manual=True)
                                                 ai_states[key]["reentry_retry_cnt"] = 0
                                                 ai_states[key]["target_fsm"] = "SHUTDOWN_WAIT"
-                                                ai_states[key]["shutdown_timer"] = time.time() + 2.0
+                                                ai_states[key]["shutdown_timer"] = time.time() + g_val(1.8, 2.2)
                                             else:
-                                                ai_states[key]["target_fsm"] = "TOWN_MAINT_REENTRY_WAIT"
-                                                ai_states[key]["reentry_wait_start"] = time.time()
+                                                is_target_s4 = ("4-" in dungeon_name or "4층" in dungeon_name or is_veranda_test)
+                                                if is_target_s4:
+                                                    target_book_paths = ["qq/silver/silver4book.png", "qq/silver4book.png", "silver/silver4book.png"]
+                                                    book_label = "사막 던전 4층(silver4book.png)"
+                                                else:
+                                                    target_book_paths = ["qq/silver/silver3book.png", "qq/silver3book.png", "silver/silver3book.png"]
+                                                    book_label = "사막 던전 3층(silver3book.png)"
+
+                                                dprint(key, f"📖 [사던 180초 초과 ➔ 베란다 던전책 직행] 마을 귀환 없이 F3->F8 던전책으로 {book_label} 이동을 시작합니다!")
+                                                ensure_minimap_open(check_time=1.5, pre_teleport=True)
+
+                                                book_opened = False
+                                                for bk_try in range(2):
+                                                    scr_bk_pre = latest_frames.get(key)
+                                                    bk_pre_gray = cv2.cvtColor(scr_bk_pre[130:355, 15:250], cv2.COLOR_BGR2GRAY) if (scr_bk_pre is not None and scr_bk_pre.shape[0] >= 355 and scr_bk_pre.shape[1] >= 250) else None
+                                                    dprint(key, f"▶ [사던 베란다 던전책] F3(2회) -> F8 오픈 시도 ({bk_try+1}/2)")
+                                                    send_keyboard_key(p_serial, p_lock, 196, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 196, 0, is_manual=True)
+                                                    wait_with_heal(g_val(0.14, 0.22))
+                                                    send_keyboard_key(p_serial, p_lock, 196, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 196, 0, is_manual=True)
+                                                    wait_with_heal(g_val(0.22, 0.32))
+                                                    send_keyboard_key(p_serial, p_lock, 201, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 201, 0, is_manual=True)
+
+                                                    bk_wait_end = time.time() + 2.0
+                                                    while time.time() < bk_wait_end:
+                                                        wait_with_heal(0.1)
+                                                        scr_bk = latest_frames.get(key)
+                                                        if scr_bk is None:
+                                                            continue
+                                                        ic_img = globals().get("img_close")
+                                                        ic_mask = globals().get("img_close_mask")
+                                                        if ic_img is not None and scr_bk.shape[1] >= 300 and scr_bk.shape[0] >= 50:
+                                                            try:
+                                                                c_roi_bk = scr_bk[0:50, 215:300]
+                                                                if c_roi_bk.shape[0] >= ic_img.shape[0] and c_roi_bk.shape[1] >= ic_img.shape[1]:
+                                                                    res_bk = cv2.matchTemplate(c_roi_bk, ic_img, cv2.TM_CCORR_NORMED, mask=cv2.merge([ic_mask]*3)) if ic_mask is not None else cv2.matchTemplate(c_roi_bk, ic_img, cv2.TM_CCOEFF_NORMED)
+                                                                    if cv2.minMaxLoc(res_bk)[1] >= 0.78:
+                                                                        book_opened = True
+                                                                        break
+                                                            except Exception:
+                                                                pass
+                                                        if bk_pre_gray is not None and scr_bk.shape[0] >= 355 and scr_bk.shape[1] >= 250:
+                                                            bk_cur_gray = cv2.cvtColor(scr_bk[130:355, 15:250], cv2.COLOR_BGR2GRAY)
+                                                            diff_bk = cv2.absdiff(bk_pre_gray, bk_cur_gray)
+                                                            if cv2.countNonZero(cv2.threshold(diff_bk, 22, 255, cv2.THRESH_BINARY)[1]) >= 10000:
+                                                                book_opened = True
+                                                                break
+                                                    if book_opened:
+                                                        wait_with_heal(g_val(0.3, 0.5))
+                                                        break
+
+                                                if not book_opened:
+                                                    send_keyboard_key(p_serial, p_lock, 177, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 177, 0, is_manual=True)
+                                                    send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                                    report_alert_to_cc(key, "NO_BOOK", "던전기억책 없음", f"{dungeon_name} 베란다 180초 실패 후 F3->F8 2회 시도했으나 기억창 미출현 (일시정지)", force=True)
+                                                    dprint(key, "🛑 [사던 던전기억책 없음 확정] 기억창이 열리지 않아 일시정지합니다.")
+                                                    ai_states[key].update({"reentry_retry_cnt": 0, "is_paused": True, "target_fsm": "IDLE"})
+                                                    return
+
+                                                # 커서가 왼쪽 던전 글자를 가리지 않도록 목록창 우측 빈 공간(X:175~200, Y:225~255)에 주차
+                                                cur_x, cur_y = ai_states.get(key, {}).get("cursor_pos", [400, 300])
+                                                scr_book = latest_frames.get(key)
+                                                if scr_book is not None:
+                                                    real_c = find_cursor_pos(scr_book, last_pos=(cur_x, cur_y), allow_full_scan=True)
+                                                    if real_c:
+                                                        cur_x, cur_y = real_c[0], real_c[1]
+                                                        ai_states[key]["cursor_pos"] = [cur_x, cur_y]
+
+                                                park_x = int(round(g_val(175, 200)))
+                                                park_y = int(round(g_val(225, 255)))
+                                                dx_b, dy_b = park_x - cur_x, park_y - cur_y
+                                                dur_b = apply_human_variance(0.15 + 0.05 * math.log2((math.hypot(dx_b, dy_b) / 20.0) + 1.0) if math.hypot(dx_b, dy_b) > 0 else 0.1)
+                                                pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": generate_human_deltas(dx_b, dy_b, duration=dur_b, behavior="NORMAL", key=key)})
+                                                ai_states[key]["pico_arrived"] = False
+                                                ai_states[key]["cursor_pos"] = [park_x, park_y]
+                                                wait_with_heal(dur_b + g_val(0.3, 0.5))
+
+                                                def wait_sadeon_book_scroll_stop(base_min=0.6, base_max=0.8):
+                                                    wait_with_heal(g_val(base_min, base_max))
+                                                    prev_g = None
+                                                    stable_cnt = 0
+                                                    stop_deadline = time.time() + 1.5
+                                                    while time.time() < stop_deadline:
+                                                        scr_st = latest_frames.get(key)
+                                                        if scr_st is not None and scr_st.shape[0] >= 355 and scr_st.shape[1] >= 240:
+                                                            cur_g = cv2.cvtColor(scr_st[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                                                            if prev_g is not None and prev_g.shape == cur_g.shape:
+                                                                diff_st = cv2.absdiff(prev_g, cur_g)
+                                                                if cv2.countNonZero(cv2.threshold(diff_st, 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                                                    stable_cnt += 1
+                                                                    if stable_cnt >= 2:
+                                                                        break
+                                                                else:
+                                                                    stable_cnt = 0
+                                                            prev_g = cur_g
+                                                        wait_with_heal(g_val(0.10, 0.14))
+
+                                                def find_sadeon_book_exact(img_paths):
+                                                    scr_now = latest_frames.get(key)
+                                                    if scr_now is None:
+                                                        return None
+                                                    h_scr, w_scr = scr_now.shape[:2]
+                                                    search_area = scr_now[0:min(400, h_scr), 0:min(290, w_scr)]
+                                                    for img_path in img_paths:
+                                                        if not os.path.exists(img_path):
+                                                            continue
+                                                        with open(img_path, "rb") as _f:
+                                                            _arr = np.asarray(bytearray(_f.read()), dtype=np.uint8)
+                                                        tmpl_bgra = cv2.imdecode(_arr, cv2.IMREAD_UNCHANGED)
+                                                        if tmpl_bgra is None:
+                                                            continue
+                                                        tmpl_bgr = tmpl_bgra[:, :, :3] if len(tmpl_bgra.shape) == 3 else cv2.cvtColor(tmpl_bgra, cv2.COLOR_GRAY2BGR)
+                                                        th_h, tw_w = tmpl_bgr.shape[:2]
+                                                        if search_area.shape[0] < th_h or search_area.shape[1] < tw_w:
+                                                            continue
+
+                                                        res_full = cv2.matchTemplate(search_area, tmpl_bgr, cv2.TM_CCOEFF_NORMED)
+                                                        res_full = np.nan_to_num(res_full, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                                                        if tw_w >= 40:
+                                                            dx1, dx2 = max(0, tw_w - 24), max(1, tw_w - 11)
+                                                            digit_tmpl = cv2.cvtColor(tmpl_bgr[:, dx1:dx2], cv2.COLOR_BGR2GRAY)
+                                                            if float(np.std(digit_tmpl)) >= 5.0:
+                                                                temp_res = res_full.copy()
+                                                                best_pos = None
+                                                                best_digit_score = -1.0
+
+                                                                for _ in range(10):
+                                                                    _, max_v, _, max_l = cv2.minMaxLoc(temp_res)
+                                                                    if np.isnan(max_v) or np.isinf(max_v) or max_v < 0.80:
+                                                                        break
+                                                                    cx, cy = max_l[0], max_l[1]
+                                                                    rx1 = max(0, cx + dx1 - 1)
+                                                                    ry1 = max(0, cy - 1)
+                                                                    rx2 = min(search_area.shape[1], cx + dx2 + 1)
+                                                                    ry2 = min(search_area.shape[0], cy + th_h + 1)
+                                                                    roi_d = cv2.cvtColor(search_area[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2GRAY)
+                                                                    if roi_d.shape[0] >= digit_tmpl.shape[0] and roi_d.shape[1] >= digit_tmpl.shape[1] and float(np.std(roi_d)) >= 5.0:
+                                                                        res_d = cv2.matchTemplate(roi_d, digit_tmpl, cv2.TM_CCOEFF_NORMED)
+                                                                        res_d = np.nan_to_num(res_d, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                                                                        d_score = float(cv2.minMaxLoc(res_d)[1])
+                                                                        if not (np.isnan(d_score) or np.isinf(d_score)) and d_score >= 0.85 and d_score > best_digit_score:
+                                                                            best_digit_score = d_score
+                                                                            best_pos = (cx + tw_w // 2, cy + th_h // 2)
+                                                                    cv2.circle(temp_res, max_l, 8, -1.0, -1)
+                                                                if best_pos:
+                                                                    return best_pos
+                                                            else:
+                                                                _, max_v, _, max_l = cv2.minMaxLoc(res_full)
+                                                                if not (np.isnan(max_v) or np.isinf(max_v)) and max_v >= 0.90:
+                                                                    return (max_l[0] + tw_w // 2, max_l[1] + th_h // 2)
+                                                        else:
+                                                            _, max_v, _, max_l = cv2.minMaxLoc(res_full)
+                                                            if not (np.isnan(max_v) or np.isinf(max_v)) and max_v >= 0.88:
+                                                                return (max_l[0] + tw_w // 2, max_l[1] + th_h // 2)
+                                                    return None
+
+                                                # 본던(5회)보다 20회 더 많은 총 25회 스크롤 후 완전 정지 상태에서 매칭
+                                                dprint(key, "🔽 [사던 던전책 스크롤] 본던보다 20회 더(총 25회) 휠을 내린 뒤 완전 정지까지 대기합니다.")
+                                                for _ in range(25):
+                                                    send_mouse_scroll(p_serial, p_lock, -1 * int(round(g_val(3, 6))))
+                                                    wait_with_heal(g_val(0.08, 0.12))
+                                                wait_sadeon_book_scroll_stop(0.6, 0.8)
+
+                                                book_pos = None
+                                                for _ in range(5):
+                                                    book_pos = find_sadeon_book_exact(target_book_paths)
+                                                    if book_pos:
+                                                        break
+                                                    wait_with_heal(g_val(0.15, 0.25))
+
+                                                # 25회 스크롤이 약간 모자라거나 지나쳤을 때를 대비한 정지 후 보정 스캔(하향 ➔ 상향)
+                                                if not book_pos:
+                                                    dprint(key, "🔎 [사던 던전책 보정 탐색] 25회 정지 화면에서 미발견 ➔ 정지 후 하향/상향 보정 스캔 진행")
+                                                    last_lg = None
+                                                    same_bot = 0
+                                                    for _ in range(6):
+                                                        send_mouse_scroll(p_serial, p_lock, -1 * int(round(g_val(3, 5))))
+                                                        wait_sadeon_book_scroll_stop(0.35, 0.45)
+                                                        book_pos = find_sadeon_book_exact(target_book_paths)
+                                                        if book_pos:
+                                                            break
+                                                        scr_b = latest_frames.get(key)
+                                                        if scr_b is not None and scr_b.shape[0] >= 355 and scr_b.shape[1] >= 240:
+                                                            cur_lg = cv2.cvtColor(scr_b[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                                                            if last_lg is not None and last_lg.shape == cur_lg.shape:
+                                                                if cv2.countNonZero(cv2.threshold(cv2.absdiff(last_lg, cur_lg), 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                                                    same_bot += 1
+                                                                    if same_bot >= 2:
+                                                                        break
+                                                                else:
+                                                                    same_bot = 0
+                                                            last_lg = cur_lg
+
+                                                if not book_pos:
+                                                    last_lg = None
+                                                    same_top = 0
+                                                    for _ in range(20):
+                                                        send_mouse_scroll(p_serial, p_lock, int(round(g_val(3, 5))))
+                                                        wait_sadeon_book_scroll_stop(0.35, 0.45)
+                                                        book_pos = find_sadeon_book_exact(target_book_paths)
+                                                        if book_pos:
+                                                            break
+                                                        scr_t = latest_frames.get(key)
+                                                        if scr_t is not None and scr_t.shape[0] >= 355 and scr_t.shape[1] >= 240:
+                                                            cur_lg = cv2.cvtColor(scr_t[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                                                            if last_lg is not None and last_lg.shape == cur_lg.shape:
+                                                                if cv2.countNonZero(cv2.threshold(cv2.absdiff(last_lg, cur_lg), 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                                                    same_top += 1
+                                                                    if same_top >= 2:
+                                                                        break
+                                                                else:
+                                                                    same_top = 0
+                                                            last_lg = cur_lg
+
+                                                if book_pos:
+                                                    dprint(key, f"✅ [사던 던전책 매칭 성공] {book_label} 숫자 정밀 검증 완료({book_pos[0]}, {book_pos[1]})! 원클릭 텔레포트합니다.")
+                                                    safe_bx = book_pos[0] + int(round(g_val(-2, 2)))
+                                                    safe_by = book_pos[1] + int(round(g_val(-2, 2)))
+                                                    m_click_ack(safe_bx, safe_by, jx=0, jy=0, double=False, pre_delay=g_val(0.37, 0.72))
+
+                                                    wait_with_heal(g_val(1.5, 2.5))
+                                                    send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                                    wait_with_heal(g_val(0.2, 0.4))
+
+                                                    # 3층/4층 목표별 던전책 직행 착지 확인 (상대비교 or 0.96 2연속 / 미니맵 암전방어, 최대 10초)
+                                                    def _load_sadeon_book_in_tmpl(p_path):
+                                                        if not p_path or not os.path.exists(p_path):
+                                                            return None
+                                                        mtime_p = os.path.getmtime(p_path)
+                                                        ck = f"sadeon_bk_in_{p_path}"
+                                                        cached_p = loaded_models.get(ck)
+                                                        if not cached_p or cached_p.get("mtime") != mtime_p:
+                                                            with open(p_path, "rb") as _f:
+                                                                _arr = np.asarray(bytearray(_f.read()), dtype=np.uint8)
+                                                            _bgra = cv2.imdecode(_arr, cv2.IMREAD_UNCHANGED)
+                                                            if _bgra is not None:
+                                                                if len(_bgra.shape) == 3 and _bgra.shape[2] == 4:
+                                                                    cached_p = {"color": cv2.cvtColor(_bgra[:, :, :3], cv2.COLOR_BGR2GRAY), "mask": _bgra[:, :, 3], "mtime": mtime_p}
+                                                                else:
+                                                                    _g = cv2.cvtColor(_bgra, cv2.COLOR_BGR2GRAY) if len(_bgra.shape) == 3 else _bgra
+                                                                    cached_p = {"color": _g, "mask": None, "mtime": mtime_p}
+                                                            else:
+                                                                cached_p = None
+                                                            loaded_models[ck] = cached_p
+                                                        return cached_p
+
+                                                    def _match_sadeon_book_gray(roi_g, tmpl_d):
+                                                        if not tmpl_d or tmpl_d.get("color") is None:
+                                                            return 0.0
+                                                        t_c = tmpl_d["color"]
+                                                        if roi_g.shape[0] < t_c.shape[0] or roi_g.shape[1] < t_c.shape[1]:
+                                                            return 0.0
+                                                        r_m = cv2.matchTemplate(roi_g, t_c, cv2.TM_CCORR_NORMED, mask=tmpl_d["mask"]) if tmpl_d.get("mask") is not None else cv2.matchTemplate(roi_g, t_c, cv2.TM_CCOEFF_NORMED)
+                                                        _, mv, _, _ = cv2.minMaxLoc(r_m)
+                                                        return 0.0 if (np.isnan(mv) or np.isinf(mv)) else float(mv)
+
+                                                    if is_target_s4:
+                                                        target_map_dng = dungeon_name if ("4-" in dungeon_name) else "사던 4-1"
+                                                        main_in_path = "qq/silver/silver4_in.png"
+                                                        rival_in_path = "qq/silver/silver3_num.png" if os.path.exists("qq/silver/silver3_num.png") else "qq/silver/silver3_in.png"
+                                                        floor_lbl_bk = "사던 4층"
+                                                    else:
+                                                        target_map_dng = "사던 3층"
+                                                        main_in_path = "qq/silver/silver3_in.png"
+                                                        rival_in_path = "qq/silver/silver4_in.png"
+                                                        floor_lbl_bk = "사던 3층"
+
+                                                    target_assets_bk = get_pc_assets(target_map_dng)
+                                                    target_gray_bk = target_assets_bk.get("gray") if target_assets_bk else None
+                                                    tmpl_main_bk = _load_sadeon_book_in_tmpl(main_in_path)
+                                                    tmpl_rival_bk = _load_sadeon_book_in_tmpl(rival_in_path)
+                                                    book_text_streak = 0
+                                                    book_map_streak = 0
+                                                    book_wait_start = time.time()
+                                                    while time.time() - book_wait_start < 10.0:
+                                                        wait_with_heal(0.2)
+                                                        scr_bk_land = latest_frames.get(key)
+                                                        if scr_bk_land is None:
+                                                            continue
+                                                        h_sb, w_sb = scr_bk_land.shape[:2]
+                                                        entered_target_book = False
+
+                                                        if tmpl_main_bk and tmpl_main_bk.get("color") is not None:
+                                                            try:
+                                                                roi_sb = cv2.cvtColor(scr_bk_land[max(0, min(h_sb, 420)):max(0, min(h_sb, 485)), 0:min(w_sb, 150)], cv2.COLOR_BGR2GRAY)
+                                                                sc_main = _match_sadeon_book_gray(roi_sb, tmpl_main_bk)
+                                                                if tmpl_rival_bk and tmpl_rival_bk.get("color") is not None:
+                                                                    sc_rival = _match_sadeon_book_gray(roi_sb, tmpl_rival_bk)
+                                                                    is_txt_ok = (sc_main >= 0.84) and ((sc_main - sc_rival) >= 0.04)
+                                                                else:
+                                                                    is_txt_ok = (sc_main >= 0.96)
+                                                                if is_txt_ok:
+                                                                    book_text_streak += 1
+                                                                    if book_text_streak >= 2:
+                                                                        entered_target_book = True
+                                                                else:
+                                                                    book_text_streak = 0
+                                                            except Exception:
+                                                                book_text_streak = 0
+
+                                                        if not entered_target_book and target_gray_bk is not None and h_sb >= 125 and w_sb >= 140:
+                                                            try:
+                                                                mm_g_bk = cv2.cvtColor(scr_bk_land[0:125, 0:140], cv2.COLOR_BGR2GRAY)
+                                                                cv2.circle(mm_g_bk, (71, 63), 10, 255, -1)
+                                                                th_v_bk = int(current_settings.get(key, {}).get("oak_thresh", 127))
+                                                                _, mm_bin_bk = cv2.threshold(mm_g_bk, th_v_bk, 255, cv2.THRESH_BINARY)
+                                                                _, ref_bin_bk = cv2.threshold(target_gray_bk, th_v_bk, 255, cv2.THRESH_BINARY)
+                                                                if cv2.countNonZero(mm_bin_bk) >= 600 and ref_bin_bk.shape[0] >= 125 and ref_bin_bk.shape[1] >= 140:
+                                                                    res_mbk = cv2.matchTemplate(ref_bin_bk, mm_bin_bk, cv2.TM_CCOEFF_NORMED)
+                                                                    _, max_v_mbk, _, _ = cv2.minMaxLoc(res_mbk)
+                                                                    if not (np.isnan(max_v_mbk) or np.isinf(max_v_mbk)) and max_v_mbk >= 0.50:
+                                                                        book_map_streak += 1
+                                                                        if book_map_streak >= 2:
+                                                                            entered_target_book = True
+                                                                    else:
+                                                                        book_map_streak = 0
+                                                                else:
+                                                                    book_map_streak = 0
+                                                            except Exception:
+                                                                book_map_streak = 0
+
+                                                        if entered_target_book:
+                                                            dprint(key, f"🎉 [{floor_lbl_bk} 던전책 직행 착지 확인] 즉시 {floor_lbl_bk} 사냥/Zone 이동을 시작합니다!")
+                                                            break
+
+                                                    ai_states[key].pop("override_dungeon_name", None)
+                                                    ai_states[key].update({
+                                                        "entered_target_floor": True,
+                                                        "is_out_of_zone": True,
+                                                        "zone_check_time": 0.0,
+                                                        "town_done_logged": False,
+                                                        "dungeon_map_pos": None,
+                                                        "dungeon_last_map_pos": None,
+                                                        "last_full_scan_time": 0.0,
+                                                        "dungeon_global_path": [],
+                                                        "current_target_node": None,
+                                                        "scan_6f_continuous": False,
+                                                        "waiting_for_6f_in": False,
+                                                        "portal_retry_mode": False,
+                                                        "portal_entry_start_time": 0,
+                                                        "sadeon_step_try_cnt": 0,
+                                                        "sadeon_on_spot_timer_reset": False,
+                                                        "is_pulling": False,
+                                                        "is_attacking": False,
+                                                        "arrow_is_firing": False,
+                                                        "reentry_retry_cnt": 0,
+                                                        "portal_tele_grace_time": max(ai_states[key].get("portal_tele_grace_time", 0.0), time.time() + 5.0),
+                                                        "target_fsm": "IDLE",
+                                                        "cooldown": time.time() + g_val(0.6, 0.9)
+                                                    })
+                                                else:
+                                                    dprint(key, f"❌ [사던 던전책 목록 미발견] {book_label}을 찾지 못해 일시정지합니다.")
+                                                    send_keyboard_key(p_serial, p_lock, 177, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 177, 0, is_manual=True)
+                                                    send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                                    report_alert_to_cc(key, "NO_BOOK", "던전기억책 목록 미발견", f"{dungeon_name} 던전책에서 {book_label} 미발견 (일시정지)", force=True)
+                                                    ai_states[key].update({"reentry_retry_cnt": 0, "is_paused": True, "target_fsm": "IDLE"})
+                                                    return
                                     else:
                                         dprint(key, f"❌ 축순 기억창에서 사던 북마크({silver_bm_candidates[0]})를 찾지 못했습니다.")
                                         send_keyboard_key(p_serial, p_lock, 177, 1, is_manual=True); time.sleep(0.05); send_keyboard_key(p_serial, p_lock, 177, 0, is_manual=True)
@@ -36774,163 +37291,355 @@ for i, pc in enumerate(MINI_PCS):
     btn_double_tap.pack(fill="x", expand=True, padx=2)
     '''
 
-    # 👇👇 [사던 진입 테스트 버튼 2종] 👇👇
-    def run_sadeon_veranda_to_4f_test(target_key=key):
-        if not picos.get(target_key):
+    # 👇👇 [사던 4층 던전책 직행 단독 테스트 버튼] 👇👇
+    def run_sadeon_4f_book_test(target_key=key, btn_w=None):
+        p_serial = picos.get(target_key)
+        p_lock = pico_locks.get(target_key)
+        if not p_serial:
             print(f"❌ [{target_key}] 피코 연결 안됨!")
+            return
+
+        if ai_states.get(target_key, {}).get("sadeon_book_test_running", False):
+            print(f"⚠️ [{target_key}] 이미 사던4층 던전책 테스트가 진행 중입니다.")
             return
 
         global active_manual_target
         if active_manual_target == target_key:
             toggle_manual(None)
 
-        # 사냥터가 사던 4층으로 안 되어 있으면 자동으로 '사던 4-1'로 맞춤
-        v_d = gui_vars.get(target_key, {})
-        if v_d:
-            is_p = v_d.get("use_party_hunt", tk.BooleanVar(value=False)).get() or v_d.get("use_party_fixed", tk.BooleanVar(value=False)).get()
-            d_var = v_d["party_dungeon_name"] if is_p else v_d["dungeon_name"]
-            if "사던 4-" not in d_var.get() and "사던 4층" not in d_var.get():
-                d_var.set("사던 4-1")
-                sync_gui_vars()
-
-        print(f"\n🧪 [{target_key}] [사던 테스트 1: 베란다 ➔ 4층] 가동! (베란다 포탈 진입 ➔ 3층 길찾기 ➔ 4층 진입)")
-        if target_key not in ai_states or not ai_states[target_key].get("is_hunt_active", False):
+        if target_key in ai_states and ai_states[target_key].get("is_hunt_active", False):
+            print(f"🔄 [{target_key}] 테스트 안전을 위해 자동 사냥을 정지하고 던전책 테스트만 단독 실행합니다.")
             toggle_individual_hunt(target_key)
 
-        def _inject_veranda_test():
-            import time
-            time.sleep(0.35)
-            if target_key in ai_states:
-                st = ai_states[target_key]
-                st["abort_macro"] = True
-                with pico_queues[target_key].mutex: pico_queues[target_key].queue.clear()
-                clear_movements_only(pico_queues[target_key])
-                if st.get("sweep_active", False):
-                    pico_queues[target_key].put({"action": "SWEEP_STOP"})
-                    st["sweep_active"] = False
+        ai_states[target_key]["sadeon_book_test_running"] = True
 
-                st["sadeon_test_from_veranda"] = True
-                st["entered_target_floor"] = False
-                st["override_dungeon_name"] = "사던 3to4"
-                st["force_floor_scan"] = False
-                st["dungeon_map_pos"] = None
-                st["dungeon_last_map_pos"] = None
-                st["dungeon_global_path"] = []
-                st["current_target_node"] = None
-                st["portal_retry_mode"] = False
-                st["portal_entry_start_time"] = 0
-                st["scan_6f_continuous"] = False
-                st["waiting_for_6f_in"] = False
-                st["sadeon_step_try_cnt"] = 0
-                st["sadeon_on_spot_timer_reset"] = False
+        def _sadeon_book_test_worker():
+            import time as builtin_time
 
-                st["is_pulling"] = False
-                st["is_attacking"] = False
-                st["arrow_is_firing"] = False
-                st["has_fired_arrow"] = False
-                st["town_thread_running"] = False
+            class ManualAbort(BaseException):
+                pass
 
-                st["target_fsm"] = "TOWN_MAINT_RETURN"
-                st["backup_target_fsm"] = "TOWN_MAINT_RETURN"
-                st["cooldown"] = time.time() + 0.1
+            def check_abort():
+                st_chk = ai_states.get(target_key, {})
+                if active_manual_target == target_key or st_chk.get("is_hunt_active", False) or st_chk.get("is_paused", False):
+                    raise ManualAbort()
+                curr_f = str(st_chk.get("target_fsm", ""))
+                if curr_f.startswith("DEATH_RESTART") or curr_f.startswith("CERTI_") or st_chk.get("death_detect_start", 0) > 0:
+                    raise ManualAbort()
 
-        threading.Thread(target=_inject_veranda_test, daemon=True).start()
+            class SafeTime:
+                @staticmethod
+                def sleep(duration):
+                    end_t = builtin_time.time() + duration
+                    while builtin_time.time() < end_t:
+                        check_abort()
+                        builtin_time.sleep(0.02)
 
-    def run_sadeon_3f_to_4f_test(target_key=key):
-        if not picos.get(target_key):
-            print(f"❌ [{target_key}] 피코 연결 안됨!")
-            return
+                @staticmethod
+                def time():
+                    check_abort()
+                    return builtin_time.time()
 
-        global active_manual_target
-        if active_manual_target == target_key:
-            toggle_manual(None)
+            time = SafeTime()
 
-        # 사냥터가 사던 4층으로 안 되어 있으면 자동으로 '사던 4-1'로 맞춤
-        v_d = gui_vars.get(target_key, {})
-        if v_d:
-            is_p = v_d.get("use_party_hunt", tk.BooleanVar(value=False)).get() or v_d.get("use_party_fixed", tk.BooleanVar(value=False)).get()
-            d_var = v_d["party_dungeon_name"] if is_p else v_d["dungeon_name"]
-            if "사던 4-" not in d_var.get() and "사던 4층" not in d_var.get():
-                d_var.set("사던 4-1")
-                sync_gui_vars()
+            try:
+                if btn_w is not None:
+                    root.after(0, lambda: btn_w.config(text="⏳ 사던4층 던전책 테스트 중...", bg="#F57C00", state="disabled"))
 
-        print(f"\n🧪 [{target_key}] [사던 테스트 2: 3층 ➔ 4층] 가동! (현재 3층 위치에서 4층 포탈 A* 추적 및 4층 진입)")
-        if target_key not in ai_states or not ai_states[target_key].get("is_hunt_active", False):
-            toggle_individual_hunt(target_key)
+                target_book_paths = ["qq/silver/silver4book.png", "qq/silver4book.png", "silver/silver4book.png"]
+                existing_paths = [p for p in target_book_paths if os.path.exists(p)]
+                if not existing_paths:
+                    dprint(target_key, f"❌ [던전책 테스트 중단] 템플릿 이미지가 없습니다! 확인 경로: {target_book_paths}")
+                    return
 
-        def _inject_3to4_test():
-            import time
-            time.sleep(0.35)
-            if target_key in ai_states:
-                st = ai_states[target_key]
-                st["abort_macro"] = True
-                with pico_queues[target_key].mutex: pico_queues[target_key].queue.clear()
-                clear_movements_only(pico_queues[target_key])
-                if st.get("sweep_active", False):
-                    pico_queues[target_key].put({"action": "SWEEP_STOP"})
-                    st["sweep_active"] = False
+                # 직전 정지 잔여 큐 정리 및 이동 플래그 초기화
+                time.sleep(g_val(0.22, 0.30))
+                ai_states[target_key]["is_paused"] = False
+                ai_states[target_key]["abort_macro"] = False
+                with pico_queues[target_key].mutex:
+                    pico_queues[target_key].queue.clear()
+                reset_hw_key_states(p_serial)
 
-                pico_queues[target_key].put({"action": "HOLD_KEY", "keycode": KEY_F1, "duration": g_val(0.05, 0.09)})
+                dprint(target_key, f"🧪 [사던4층 던전책 테스트 시작] 사용 이미지: {existing_paths}")
 
-                s3to4_assets = get_pc_assets("사던 3to4")
-                s3to4_graph = s3to4_assets.get("graph") if s3to4_assets else None
-                portal_nid = str(s3to4_graph.get("next_floor_node")) if (s3to4_graph and s3to4_graph.get("next_floor_node")) else None
+                # 1) F3(2회) -> F8 던전책 오픈 (최대 2회 시도)
+                book_opened = False
+                for bk_try in range(2):
+                    scr_bk_pre = latest_frames.get(target_key)
+                    bk_pre_gray = cv2.cvtColor(scr_bk_pre[130:355, 15:250], cv2.COLOR_BGR2GRAY) if (scr_bk_pre is not None and scr_bk_pre.shape[0] >= 355 and scr_bk_pre.shape[1] >= 250) else None
+                    dprint(target_key, f"▶ [던전책 테스트] F3(2회) -> F8 오픈 시도 ({bk_try+1}/2)")
 
-                st["sadeon_test_from_veranda"] = False
-                st["entered_target_floor"] = False
-                st["override_dungeon_name"] = "사던 3to4"
-                st["force_floor_scan"] = False
-                st["dungeon_map_pos"] = None
-                st["dungeon_last_map_pos"] = None
-                st["last_full_scan_time"] = 0.0
-                st["dungeon_global_path"] = []
-                st["current_target_node"] = portal_nid
-                st["portal_retry_mode"] = False
-                st["portal_entry_start_time"] = 0
-                st["scan_6f_continuous"] = False
-                st["waiting_for_6f_in"] = False
-                st["sadeon_step_try_cnt"] = 0
-                st["sadeon_on_spot_timer_reset"] = False
+                    send_keyboard_key(p_serial, p_lock, 196, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 196, 0, is_manual=True)
+                    time.sleep(g_val(0.14, 0.22))
+                    send_keyboard_key(p_serial, p_lock, 196, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 196, 0, is_manual=True)
+                    time.sleep(g_val(0.22, 0.32))
+                    send_keyboard_key(p_serial, p_lock, 201, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 201, 0, is_manual=True)
 
-                st["is_pulling"] = False
-                st["is_attacking"] = False
-                st["arrow_is_firing"] = False
-                st["has_fired_arrow"] = False
-                st["town_thread_running"] = False
+                    bk_wait_end = time.time() + 2.0
+                    while time.time() < bk_wait_end:
+                        time.sleep(0.1)
+                        scr_bk = latest_frames.get(target_key)
+                        if scr_bk is None:
+                            continue
+                        ic_img = globals().get("img_close")
+                        ic_mask = globals().get("img_close_mask")
+                        if ic_img is not None and scr_bk.shape[1] >= 300 and scr_bk.shape[0] >= 50:
+                            try:
+                                c_roi_bk = scr_bk[0:50, 215:300]
+                                if c_roi_bk.shape[0] >= ic_img.shape[0] and c_roi_bk.shape[1] >= ic_img.shape[1]:
+                                    res_bk = cv2.matchTemplate(c_roi_bk, ic_img, cv2.TM_CCORR_NORMED, mask=cv2.merge([ic_mask]*3)) if ic_mask is not None else cv2.matchTemplate(c_roi_bk, ic_img, cv2.TM_CCOEFF_NORMED)
+                                    if cv2.minMaxLoc(res_bk)[1] >= 0.78:
+                                        book_opened = True
+                                        break
+                            except Exception:
+                                pass
+                        if bk_pre_gray is not None and scr_bk.shape[0] >= 355 and scr_bk.shape[1] >= 250:
+                            bk_cur_gray = cv2.cvtColor(scr_bk[130:355, 15:250], cv2.COLOR_BGR2GRAY)
+                            diff_bk = cv2.absdiff(bk_pre_gray, bk_cur_gray)
+                            if cv2.countNonZero(cv2.threshold(diff_bk, 22, 255, cv2.THRESH_BINARY)[1]) >= 10000:
+                                book_opened = True
+                                break
+                    if book_opened:
+                        time.sleep(g_val(0.30, 0.50))
+                        break
 
-                st["target_fsm"] = "IDLE"
-                st["backup_target_fsm"] = "IDLE"
-                st["cooldown"] = time.time() + 0.15
-                print(f"✅ [{target_key}] '사던 3to4' 지도 장착 완료! (목표 포탈 노드: {portal_nid})")
+                if not book_opened:
+                    send_keyboard_key(p_serial, p_lock, 177, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 177, 0, is_manual=True)
+                    time.sleep(g_val(0.12, 0.20))
+                    send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                    dprint(target_key, "❌ [던전책 테스트 실패] F3->F8 2회 시도 후에도 던전책 창이 열리지 않았습니다. (F1 복귀 완료)")
+                    return
 
-        threading.Thread(target=_inject_3to4_test, daemon=True).start()
+                def move_cursor_and_ack(tx, ty):
+                    cur_x, cur_y = ai_states.get(target_key, {}).get("cursor_pos", [400, 300])
+                    scr_m = latest_frames.get(target_key)
+                    if scr_m is not None:
+                        real_c = find_cursor_pos(scr_m, last_pos=(cur_x, cur_y), check_circle=True, allow_full_scan=True)
+                        if real_c:
+                            cur_x, cur_y = real_c[0], real_c[1]
+                            ai_states[target_key]["cursor_pos"] = [cur_x, cur_y]
+                    h_s, w_s = scr_m.shape[:2] if scr_m is not None else (600, 800)
+                    fx = int(max(5, min(w_s - 5, tx)))
+                    fy = int(max(5, min(h_s - 5, ty)))
+                    dist_m = math.hypot(fx - cur_x, fy - cur_y)
+                    dur_m = apply_human_variance(0.08 + 0.035 * math.log2((dist_m / 20.0) + 1.0) if dist_m > 0 else 0.1) * 1.4
+                    deltas_m = generate_human_deltas(fx - cur_x, fy - cur_y, duration=dur_m, behavior="NORMAL", key=target_key)
+                    if deltas_m:
+                        pico_queues[target_key].put({"action": "CUSTOM_MOVE", "deltas": deltas_m})
+                    pico_queues[target_key].put({"action": "SPECIAL_ACK"})
+                    ai_states[target_key]["special_ack_arrived"] = False
+                    ai_states[target_key]["pico_arrived"] = False
+                    ai_states[target_key]["cursor_pos"] = [fx, fy]
+
+                    ack_deadline = time.time() + max(1.5, dur_m + 0.8)
+                    while time.time() < ack_deadline:
+                        if ai_states.get(target_key, {}).get("special_ack_arrived", False):
+                            break
+                        time.sleep(0.03)
+                    scr_after = latest_frames.get(target_key)
+                    if scr_after is not None:
+                        real_c2 = find_cursor_pos(scr_after, last_pos=(fx, fy), check_circle=True, allow_full_scan=False)
+                        if real_c2:
+                            ai_states[target_key]["cursor_pos"] = list(real_c2)
+
+                # 2) 글자 가림 방지를 위해 목록 우측 여백(X:175~200, Y:225~255) 주차
+                park_x = int(round(g_val(175, 200)))
+                park_y = int(round(g_val(225, 255)))
+                move_cursor_and_ack(park_x, park_y)
+                time.sleep(g_val(0.25, 0.40))
+
+                def wait_sadeon_book_scroll_stop(base_min=0.6, base_max=0.8):
+                    time.sleep(g_val(base_min, base_max))
+                    prev_g = None
+                    stable_cnt = 0
+                    stop_deadline = time.time() + 1.5
+                    while time.time() < stop_deadline:
+                        scr_st = latest_frames.get(target_key)
+                        if scr_st is not None and scr_st.shape[0] >= 355 and scr_st.shape[1] >= 240:
+                            cur_g = cv2.cvtColor(scr_st[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                            if prev_g is not None and prev_g.shape == cur_g.shape:
+                                diff_st = cv2.absdiff(prev_g, cur_g)
+                                if cv2.countNonZero(cv2.threshold(diff_st, 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                    stable_cnt += 1
+                                    if stable_cnt >= 2:
+                                        break
+                                else:
+                                    stable_cnt = 0
+                            prev_g = cur_g
+                        time.sleep(g_val(0.10, 0.14))
+
+                def find_sadeon_book_exact(img_paths):
+                    scr_now = latest_frames.get(target_key)
+                    if scr_now is None:
+                        return None, "화면없음"
+                    h_scr, w_scr = scr_now.shape[:2]
+                    search_area = scr_now[0:min(400, h_scr), 0:min(290, w_scr)]
+                    best_dbg = "미매칭"
+                    for img_path in img_paths:
+                        if not os.path.exists(img_path):
+                            continue
+                        with open(img_path, "rb") as _f:
+                            _arr = np.asarray(bytearray(_f.read()), dtype=np.uint8)
+                        tmpl_bgra = cv2.imdecode(_arr, cv2.IMREAD_UNCHANGED)
+                        if tmpl_bgra is None:
+                            continue
+                        tmpl_bgr = tmpl_bgra[:, :, :3] if len(tmpl_bgra.shape) == 3 else cv2.cvtColor(tmpl_bgra, cv2.COLOR_GRAY2BGR)
+                        th_h, tw_w = tmpl_bgr.shape[:2]
+                        if search_area.shape[0] < th_h or search_area.shape[1] < tw_w:
+                            continue
+
+                        res_full = cv2.matchTemplate(search_area, tmpl_bgr, cv2.TM_CCOEFF_NORMED)
+                        res_full = np.nan_to_num(res_full, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                        if tw_w >= 40:
+                            dx1, dx2 = max(0, tw_w - 24), max(1, tw_w - 11)
+                            digit_tmpl = cv2.cvtColor(tmpl_bgr[:, dx1:dx2], cv2.COLOR_BGR2GRAY)
+                            if float(np.std(digit_tmpl)) >= 5.0:
+                                temp_res = res_full.copy()
+                                best_pos = None
+                                best_digit_score = -1.0
+                                best_full_score = -1.0
+
+                                for _ in range(10):
+                                    _, max_v, _, max_l = cv2.minMaxLoc(temp_res)
+                                    if np.isnan(max_v) or np.isinf(max_v) or max_v < 0.80:
+                                        break
+                                    cx, cy = max_l[0], max_l[1]
+                                    rx1 = max(0, cx + dx1 - 1)
+                                    ry1 = max(0, cy - 1)
+                                    rx2 = min(search_area.shape[1], cx + dx2 + 1)
+                                    ry2 = min(search_area.shape[0], cy + th_h + 1)
+                                    roi_d = cv2.cvtColor(search_area[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2GRAY)
+                                    if roi_d.shape[0] >= digit_tmpl.shape[0] and roi_d.shape[1] >= digit_tmpl.shape[1] and float(np.std(roi_d)) >= 5.0:
+                                        res_d = cv2.matchTemplate(roi_d, digit_tmpl, cv2.TM_CCOEFF_NORMED)
+                                        res_d = np.nan_to_num(res_d, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                                        d_score = float(cv2.minMaxLoc(res_d)[1])
+                                        if not (np.isnan(d_score) or np.isinf(d_score)) and d_score >= 0.85 and d_score > best_digit_score:
+                                            best_digit_score = d_score
+                                            best_full_score = float(max_v)
+                                            best_pos = (cx + tw_w // 2, cy + th_h // 2)
+                                    cv2.circle(temp_res, max_l, 8, -1.0, -1)
+                                if best_pos:
+                                    return best_pos, f"{img_path} (전체:{best_full_score*100:.1f}% / 숫자:{best_digit_score*100:.1f}%)"
+                                best_dbg = f"{img_path} 최고전체:{float(cv2.minMaxLoc(res_full)[1])*100:.1f}%"
+                            else:
+                                _, max_v, _, max_l = cv2.minMaxLoc(res_full)
+                                if not (np.isnan(max_v) or np.isinf(max_v)) and max_v >= 0.90:
+                                    return (max_l[0] + tw_w // 2, max_l[1] + th_h // 2), f"{img_path} (폴백전체:{max_v*100:.1f}%)"
+                                best_dbg = f"{img_path} 폴백전체:{float(max_v)*100:.1f}%"
+                        else:
+                            _, max_v, _, max_l = cv2.minMaxLoc(res_full)
+                            if not (np.isnan(max_v) or np.isinf(max_v)) and max_v >= 0.88:
+                                return (max_l[0] + tw_w // 2, max_l[1] + th_h // 2), f"{img_path} (소형:{max_v*100:.1f}%)"
+                            best_dbg = f"{img_path} 소형:{float(max_v)*100:.1f}%"
+                    return None, best_dbg
+
+                # 3) 25회 스크롤 다운 후 완전 정지 대기 ➔ 1차 스캔
+                dprint(target_key, "🔽 [던전책 테스트] 25회 스크롤 후 정지 대기 및 사던 4층 매칭을 시작합니다.")
+                for _ in range(25):
+                    send_mouse_scroll(p_serial, p_lock, -1 * int(round(g_val(3, 6))))
+                    time.sleep(g_val(0.08, 0.12))
+                wait_sadeon_book_scroll_stop(0.6, 0.8)
+
+                book_pos, match_info = None, ""
+                for _ in range(5):
+                    book_pos, match_info = find_sadeon_book_exact(target_book_paths)
+                    if book_pos:
+                        break
+                    time.sleep(g_val(0.15, 0.25))
+
+                # 4) 미발견 시 하향(최대 6회) ➔ 상향(최대 20회) 보정 스캔
+                if not book_pos:
+                    dprint(target_key, f"🔎 [던전책 보정 탐색] 1차 미발견({match_info}) ➔ 하향/상향 보정 스캔 진행")
+                    last_lg = None
+                    same_bot = 0
+                    for _ in range(6):
+                        send_mouse_scroll(p_serial, p_lock, -1 * int(round(g_val(3, 5))))
+                        wait_sadeon_book_scroll_stop(0.35, 0.45)
+                        book_pos, match_info = find_sadeon_book_exact(target_book_paths)
+                        if book_pos:
+                            break
+                        scr_b = latest_frames.get(target_key)
+                        if scr_b is not None and scr_b.shape[0] >= 355 and scr_b.shape[1] >= 240:
+                            cur_lg = cv2.cvtColor(scr_b[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                            if last_lg is not None and last_lg.shape == cur_lg.shape:
+                                if cv2.countNonZero(cv2.threshold(cv2.absdiff(last_lg, cur_lg), 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                    same_bot += 1
+                                    if same_bot >= 2:
+                                        break
+                                else:
+                                    same_bot = 0
+                            last_lg = cur_lg
+
+                if not book_pos:
+                    last_lg = None
+                    same_top = 0
+                    for _ in range(20):
+                        send_mouse_scroll(p_serial, p_lock, int(round(g_val(3, 5))))
+                        wait_sadeon_book_scroll_stop(0.35, 0.45)
+                        book_pos, match_info = find_sadeon_book_exact(target_book_paths)
+                        if book_pos:
+                            break
+                        scr_t = latest_frames.get(target_key)
+                        if scr_t is not None and scr_t.shape[0] >= 355 and scr_t.shape[1] >= 240:
+                            cur_lg = cv2.cvtColor(scr_t[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                            if last_lg is not None and last_lg.shape == cur_lg.shape:
+                                if cv2.countNonZero(cv2.threshold(cv2.absdiff(last_lg, cur_lg), 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                    same_top += 1
+                                    if same_top >= 2:
+                                        break
+                                else:
+                                    same_top = 0
+                            last_lg = cur_lg
+
+                # 5) 매칭 결과에 따라 원클릭 실행 + F1 복귀
+                if book_pos:
+                    safe_bx = book_pos[0] + int(round(g_val(-2, 2)))
+                    safe_by = book_pos[1] + int(round(g_val(-2, 2)))
+                    dprint(target_key, f"✅ [던전책 테스트 매칭 성공] {match_info} ➔ 좌표({safe_bx}, {safe_by}) 이동 후 원클릭!")
+                    move_cursor_and_ack(safe_bx, safe_by)
+                    time.sleep(g_val(0.37, 0.72))
+                    send_mouse_click(p_serial, p_lock, 1, 1, is_manual=True)
+                    time.sleep(g_val(0.05, 0.09))
+                    send_mouse_click(p_serial, p_lock, 1, 0, is_manual=True)
+
+                    time.sleep(g_val(0.80, 1.20))
+                    send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                    dprint(target_key, "🎉 [던전책 테스트 완료] 사던 4층 항목 클릭 및 F1 탭 복귀를 완료했습니다! (자동사냥은 정지 상태 유지)")
+                else:
+                    dprint(target_key, f"❌ [던전책 테스트 미발견] 스크롤 탐색 완료했으나 사던 4층 항목을 찾지 못했습니다. ({match_info})")
+                    send_keyboard_key(p_serial, p_lock, 177, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 177, 0, is_manual=True)
+                    time.sleep(g_val(0.15, 0.25))
+                    send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+
+            except ManualAbort:
+                with pico_queues[target_key].mutex:
+                    pico_queues[target_key].queue.clear()
+                dprint(target_key, "🛑 [던전책 테스트 중단] 수동 개입 또는 사냥/비상 상태 전환으로 테스트를 즉시 중단했습니다.")
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                dprint(target_key, f"❌ [던전책 테스트 예외] {e}")
+            finally:
+                ai_states[target_key]["sadeon_book_test_running"] = False
+                if btn_w is not None:
+                    root.after(0, lambda: btn_w.config(text="🧪 사던4층 던전책 테스트 (F3➔F8)", bg="#00838F", state="normal"))
+
+        threading.Thread(target=_sadeon_book_test_worker, daemon=True).start()
 
     sadeon_test_frame = tk.Frame(tab2, bg=BG_PANEL)
     sadeon_test_frame.pack(side="top", fill="x", padx=10, pady=(2, 2))
 
-    btn_sadeon_t1 = tk.Button(
+    btn_sadeon_book_test = tk.Button(
         sadeon_test_frame,
-        text="🧪 사던1: 베란다➔4층",
+        text="🧪 사던4층 던전책 테스트 (F3➔F8)",
         font=("맑은 고딕", 8, "bold"),
         bg="#00838F",
         fg="white",
         relief="flat",
-        pady=1,
-        command=lambda k=key: run_sadeon_veranda_to_4f_test(k)
+        pady=2
     )
-    btn_sadeon_t1.pack(side="left", fill="x", expand=True, padx=(0, 3))
-
-    btn_sadeon_t2 = tk.Button(
-        sadeon_test_frame,
-        text="🧪 사던2: 3층➔4층진입",
-        font=("맑은 고딕", 8, "bold"),
-        bg="#6A1B9A",
-        fg="white",
-        relief="flat",
-        pady=1,
-        command=lambda k=key: run_sadeon_3f_to_4f_test(k)
-    )
-    btn_sadeon_t2.pack(side="left", fill="x", expand=True, padx=(3, 0))
+    btn_sadeon_book_test.config(command=lambda k=key, b=btn_sadeon_book_test: run_sadeon_4f_book_test(k, b))
+    btn_sadeon_book_test.pack(side="left", fill="x", expand=True, padx=0)
     # 👆👆 ------------------------------------------------------------------------- 👆👆
 
     sub_sync_frame = tk.Frame(tab2, bg=BG_PANEL)
