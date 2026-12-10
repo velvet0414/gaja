@@ -1460,10 +1460,14 @@ def get_buff_ledger_key(req):
     return f"{cid}|s{sub_slot}"
 
 def calc_needed_casts_from_ledger(req, curr_time):
-    """버퍼 장부 기준으로 부족한 방수(1~6)를 산출합니다. 사망/헤이없음/2시간초과/미기록은 무조건 6방."""
+    """버퍼 장부 기준으로 부족한 방수(1~6)를 산출합니다. 수동 풀정비/스킵버프 및 사망/헤이없음/2시간초과/미기록은 무조건 6방."""
     l_key = get_buff_ledger_key(req)
+    manual_force_6 = bool(req.get("manual_force_6", False))
     force_full = bool(req.get("force_full", False))
     reason = str(req.get("buff_reason", "")).strip()
+
+    if manual_force_6:
+        return 6, 0.0, (reason or "수동풀정비/스킵버프(6방)"), l_key
 
     if force_full:
         return 6, 0.0, (reason or "사망/헤이없음(6방)"), l_key
@@ -1901,6 +1905,7 @@ def dispatcher_thread():
                 # =====================================================================
                 
                 needed_casts, rem_sec_est, ledger_reason, req_ledger_key = calc_needed_casts_from_ledger(req_to_process, curr_time)
+                is_manual_force_6 = bool(req_to_process.get("manual_force_6", False))
                 target_casts = needed_casts
                 mode_str = ""
                 
@@ -1911,8 +1916,13 @@ def dispatcher_thread():
                 # 🚀 [고정 사냥터] "본던", "수던", "사던"은 버퍼 장부 기준 필요 방수(1~6방)를 정확히 채워줌!
                 is_fixed_dungeon = any(d in str(dungeon_name) for d in ["본던", "수던", "사던"])
                 
+                # 🚀 [수동 풀정비/스킵버프] 사냥터·버퍼 수·대기열·기억복구 무관 무조건 6방 고정!
+                if is_manual_force_6:
+                    mode_str = f"수동6방고정/{ledger_reason}"
+                    target_casts = 6
+                    history_target_casts[char_id] = {"casts": 6, "timestamp": curr_time}
                 # 🚀 [파랭이 부스터 & 고정 사냥터] 장부 기준 필요 방수(사망/헤이없음/만료 시 6방, 일반 복귀 시 부족 방수) 고정!
-                if is_blue_pot_active or is_fixed_dungeon:
+                elif is_blue_pot_active or is_fixed_dungeon:
                     base_tag = "파랭이부스터" if is_blue_pot_active else "고정사냥터"
                     mode_str = f"{base_tag}/{ledger_reason}"
                     target_casts = needed_casts
@@ -1960,8 +1970,8 @@ def dispatcher_thread():
                             history_target_casts[char_id] = {"casts": target_casts, "timestamp": curr_time}
 
                 alloc = None
-                # 🚀 고정 사냥터/파랭이 상태에서는 필요 방수(1~6방)가 모일 때까지 대기 (부족 방수 < 6방일 때 데드락 방지!)
-                min_required_casts = needed_casts if (is_blue_pot_active or is_fixed_dungeon) else min(needed_casts, 4 if num_buffers > 1 else 2)
+                # 🚀 수동 6방 강제 및 고정 사냥터/파랭이 상태에서는 목표 방수가 모일 때까지 대기
+                min_required_casts = 6 if is_manual_force_6 else (needed_casts if (is_blue_pot_active or is_fixed_dungeon) else min(needed_casts, 4 if num_buffers > 1 else 2))
                 
                 if total_current_casts >= target_casts and target_casts >= min_required_casts:
                     alloc = allocate_casts(buffers_mp, target_casts, buffers_meta=buffers_meta, queue_length=queue_length)
@@ -1986,7 +1996,7 @@ def dispatcher_thread():
                             "timeout": curr_time + 40.0,
                             "first_shooter": first_shooter,
                             "ledger_key": req_ledger_key,
-                            "force_full": bool(req_to_process.get("force_full", False))
+                            "force_full": bool(req_to_process.get("force_full", False) or is_manual_force_6)
                         }
                     
                     print(f"🧮 [{target_server}] 사냥컴({char_id}) {dungeon_name}({mode_str}) {target_casts}방 배분 완료! ➔ " + ", ".join([f"{k}({v}방)" for k, v in alloc.items()]) + f" | ★1타 대장: {first_shooter}")
@@ -2085,6 +2095,8 @@ def command_server_thread():
                                     req["client_id"] = client_id
                                     if "force_full" in msg:
                                         req["force_full"] = bool(req.get("force_full", False) or msg.get("force_full", False))
+                                    if "manual_force_6" in msg:
+                                        req["manual_force_6"] = bool(req.get("manual_force_6", False) or msg.get("manual_force_6", False))
                                     if msg.get("buff_reason"):
                                         req["buff_reason"] = msg["buff_reason"]
                                     if msg.get("char_name"):
@@ -2151,6 +2163,8 @@ def command_server_thread():
                                     req["client_id"] = client_id
                                     if "force_full" in msg:
                                         req["force_full"] = bool(req.get("force_full", False) or msg.get("force_full", False))
+                                    if "manual_force_6" in msg:
+                                        req["manual_force_6"] = bool(req.get("manual_force_6", False) or msg.get("manual_force_6", False))
                                     if msg.get("buff_reason"):
                                         req["buff_reason"] = msg["buff_reason"]
                                     if msg.get("char_name"):
@@ -9996,11 +10010,11 @@ def auto_shop_worker_thread():
                             state["pick_fail_count"] = 0 
                             cx, cy = get_real_cursor(key, img_bgr, state)
                             
-                            target_x = pos[0] + int(random.gauss(0, 2))
-                            # 🚨 [오류 원인 제거] Y축 3픽셀 위로 치던 꼼수 삭제! 안전하게 이미지 정중앙 완벽 타격!
-                            target_y = pos[1] + int(random.gauss(0, 2))
+                            target_x = pos[0] + int(round(g_val(-2, 2)))
+                            # 🎯 [타점 보정] 위쪽 빗나감 방지: Y축 +3px 하향 보정 및 지터 ±1px 강제 제한
+                            target_y = pos[1] + 3 + int(round(g_val(-1, 1)))
 
-                            s_print(key, f"📜 [장사 봇] 대화창 '물건을 찾는다' 클릭! (Y축 -3px 상향 보정 타격)")
+                            s_print(key, f"📜 [장사 봇] 대화창 '물건을 찾는다' 클릭! (Y축 +3px 하향 보정, 지터 X±2/Y±1)")
                             
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy}) 
                             
