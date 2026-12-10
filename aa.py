@@ -934,7 +934,7 @@ def _try_enter_desktop_recover(key, state, curr_time, alert_code, reason_txt, fr
                 state["backup_target_fsm_before_certi"] = "TOWN_MAINT_ROUTE_CHECK"
             elif eff_fsm == "TOWN_MAINT_BUFF":
                 state["backup_target_fsm_before_certi"] = "TOWN_MAINT_BUFF"
-            elif eff_fsm in ["TOWN_MAINT_RETURN", "TOWN_MAINT_RETURN_MP_REST", "TOWN_MAINT_REENTRY_WAIT", "TOWN_MAINT_VERIFY_ENTRY", "TOWN_MAINT_SUDUN_RUSH_LOCKED", "TOWN_MAINT_WAIT_ENTER"]:
+            elif eff_fsm in ["TOWN_MAINT_RETURN", "TOWN_MAINT_RETURN_MP_REST", "TOWN_MAINT_REENTRY_WAIT", "TOWN_MAINT_ENTRY_FAIL_WAIT", "TOWN_MAINT_VERIFY_ENTRY", "TOWN_MAINT_SUDUN_RUSH_LOCKED", "TOWN_MAINT_WAIT_ENTER"]:
                 state["backup_target_fsm_before_certi"] = "TOWN_MAINT_RETURN"
             else:
                 state["backup_target_fsm_before_certi"] = "TOWN_MAINT_WH_GO"
@@ -2744,7 +2744,7 @@ def apply_bong_assignment_to_self(my_key, new_dng, new_inv_grp, source_label="�
             (v_dict["use_party_fixed"].get() if "use_party_fixed" in v_dict else False)
         )
         curr_dng = (v_dict["party_dungeon_name"].get() if was_party_on else v_dict["dungeon_name"].get()).strip()
-        curr_inv = v_dict["invite_group"].get().strip()
+        curr_inv = v_dict["invite_group"].get().strip() if was_party_on else "선택안함"
 
         new_dng = _normalize_plan_dungeon_name(new_dng, curr_dng)
         new_inv_grp = str(new_inv_grp or "선택안함").strip()
@@ -4931,6 +4931,31 @@ HOTKEY_IMGS_MAP = {
 
 }
 
+# 창고에서 엔줄을 찾지 않는 사냥터 키워드 (창고·단축키 자가치유 공통 연동)
+SKIP_ENT_DUNGEONS = ["개미굴"]
+
+def should_check_ent_slot(key, dungeon_name=None):
+    """창고 엔줄 인출 설정(pick_ent)과 SKIP_ENT_DUNGEONS 기준으로 F10(엔줄) 단축키 점검 여부를 반환합니다."""
+    cfg = current_settings.get(key, {})
+    try:
+        ent_qty = int(cfg.get("pick_ent", 0))
+    except Exception:
+        ent_qty = 0
+    if ent_qty <= 0:
+        return False
+
+    if dungeon_name is None:
+        is_p = cfg.get("use_party_hunt", False) or cfg.get("use_party_fixed", False)
+        dungeon_name = cfg.get("party_dungeon_name", "") if is_p else cfg.get("dungeon_name", "")
+        if ai_states.get(key, {}).get("override_dungeon_name"):
+            dungeon_name = ai_states[key]["override_dungeon_name"]
+
+    dng_lower = str(dungeon_name or "").lower()
+    skip_keywords = list(SKIP_ENT_DUNGEONS) + ["오땅"]
+    if any(kw.lower() in dng_lower for kw in skip_keywords):
+        return False
+    return True
+
 ARROW_ICON_X1, ARROW_ICON_X2 = 765, 785
 ARROW_ICON_Y1, ARROW_ICON_Y2 = 526, 538
 
@@ -5648,6 +5673,7 @@ for pc in MINI_PCS:
         **buff_init_times,
         "last_haste_time": init_last_haste,
         "need_full_buff": bool(sb.get("_need_full_buff", False)),
+        "manual_force_6": False,
         "buff_full_reason": str(sb.get("_buff_full_reason", "")),
         "arrow_image": None, "next_arrow_check": 0, "last_arrow_change_time": 0.0, "arrow_is_firing": False,
         "is_attacking": False, "attack_cmd_time": 0.0, "has_fired_arrow": False, "humanize_cd": 0.0,
@@ -5666,7 +5692,11 @@ for pc in MINI_PCS:
         "last_pause_time": 0.0, "last_mob_pos": None, "last_mob_time": 0.0, "miss_count": 0,
         "pre_target_data": None, "exp_drop_wait_timer": 0.0,
         "is_real_buff_received": True, "real_buff_time": init_real_buff,
-        "in_ingame_party": False
+        "in_ingame_party": False,
+        "chukssoon_entry_in_progress": False,
+        "chukssoon_entry_dng": "",
+        "entry_fail_wait_60s": False,
+        "entry_fail_wait_reason": ""
     }
 
 def init_hardware_picos():
@@ -7687,15 +7717,55 @@ def pico_worker_thread(key):
                     if key in ai_states and q.empty(): ai_states[key]["hw_busy"] = False
                     continue
 
-                # 🛡️ [정지 커서 보라돌이 판독 헬퍼] 커서가 멈춘 직후 클릭 전 보라돌이 감지 시 즉시 클릭 취소 및 회피 트리거 발동
+                # 🛡️ [정지 커서 하단 UI & 보라돌이 통합 방어 헬퍼] 클릭 직전 하단 퀵슬롯(Y>440) 침범 또는 보라돌이 감지 시 즉시 클릭 취소
                 def _abort_if_purple_on_cursor(expected_cx, expected_cy):
                     scr_now = latest_frames.get(key)
-                    if scr_now is None:
-                        return False
-                    real_c = find_cursor_pos(scr_now, last_pos=(expected_cx, expected_cy), check_circle=False, allow_full_scan=False)
+                    real_c = None
+                    if scr_now is not None:
+                        real_c = find_cursor_pos(scr_now, last_pos=(expected_cx, expected_cy), check_circle=False, allow_full_scan=False)
+                        if real_c is None:
+                            h_u, w_u = scr_now.shape[:2]
+                            ui_y1 = 430
+                            if h_u > ui_y1 + 20:
+                                ui_roi = scr_now[ui_y1:h_u, 0:w_u]
+                                ui_targets = []
+                                if cursor_color is not None and cursor_mask is not None:
+                                    ui_targets.append((cursor_color, cursor_mask, 5, 5))
+                                if globals().get("cursor_portal_color") is not None and globals().get("cursor_portal_mask") is not None:
+                                    ui_targets.append((globals().get("cursor_portal_color"), globals().get("cursor_portal_mask"), 5, 5))
+                                if img_sword is not None and img_sword_mask is not None:
+                                    ui_targets.append((img_sword, img_sword_mask, 12, 12))
+                                if globals().get("cursor2_color") is not None and globals().get("cursor2_mask") is not None:
+                                    ui_targets.append((globals().get("cursor2_color"), globals().get("cursor2_mask"), 5, 5))
+                                best_err_u = 0.14
+                                for tmpl_u, mask_u, hx_u, hy_u in ui_targets:
+                                    try:
+                                        if ui_roi.shape[0] < tmpl_u.shape[0] or ui_roi.shape[1] < tmpl_u.shape[1]:
+                                            continue
+                                        res_u = cv2.matchTemplate(ui_roi, tmpl_u, cv2.TM_SQDIFF_NORMED, mask=mask_u)
+                                        res_u = np.nan_to_num(res_u, nan=1.0, posinf=1.0, neginf=1.0)
+                                        min_v_u, _, min_l_u, _ = cv2.minMaxLoc(res_u)
+                                        if min_v_u <= best_err_u:
+                                            best_err_u = min_v_u
+                                            real_c = (min_l_u[0] + hx_u, ui_y1 + min_l_u[1] + hy_u)
+                                    except Exception:
+                                        continue
+
                     chk_x, chk_y = (real_c[0], real_c[1]) if real_c else (expected_cx, expected_cy)
                     if real_c and key in ai_states:
                         ai_states[key]["cursor_pos"] = [chk_x, chk_y]
+
+                    if chk_y > 440 or expected_cy > 440:
+                        dprint(key, f"🛡️ [ATTACK UI 클릭 차단] 커서(X:{int(chk_x)}, Y:{int(chk_y)}) 하단 퀵슬롯/UI(Y>440) 침범 감지! 클릭 취소 및 이동 큐 정리 후 영점을 복구합니다.")
+                        clear_movements_only(q)
+                        if key in ai_states:
+                            ai_states[key]["real_cursor_pos"] = [chk_x, chk_y]
+                            ai_states[key]["cursor_pos"] = [chk_x, chk_y]
+                            ai_states[key]["cursor_lost"] = True
+                        return True
+
+                    if scr_now is None:
+                        return False
 
                     if check_purple_name(scr_now, chk_x, chk_y):
                         settings_data = current_settings.get(key, {})
@@ -8955,7 +9025,7 @@ def ai_commander_worker(target_pc):
                                 state["backup_target_fsm_before_certi"] = "TOWN_MAINT_ROUTE_CHECK"
                             elif eff_fsm == "TOWN_MAINT_BUFF":
                                 state["backup_target_fsm_before_certi"] = "TOWN_MAINT_BUFF"
-                            elif eff_fsm in ["TOWN_MAINT_RETURN", "TOWN_MAINT_RETURN_MP_REST", "TOWN_MAINT_REENTRY_WAIT", "TOWN_MAINT_VERIFY_ENTRY", "TOWN_MAINT_SUDUN_RUSH_LOCKED", "TOWN_MAINT_WAIT_ENTER"]:
+                            elif eff_fsm in ["TOWN_MAINT_RETURN", "TOWN_MAINT_RETURN_MP_REST", "TOWN_MAINT_REENTRY_WAIT", "TOWN_MAINT_ENTRY_FAIL_WAIT", "TOWN_MAINT_VERIFY_ENTRY", "TOWN_MAINT_SUDUN_RUSH_LOCKED", "TOWN_MAINT_WAIT_ENTER"]:
                                 state["backup_target_fsm_before_certi"] = "TOWN_MAINT_RETURN"
                             else:
                                 # 창고 이동/맡기기/찾기 및 판매 완료 후 엠탐 단계는 창고 이동부터 재개
@@ -12123,6 +12193,29 @@ def ai_commander_worker(target_pc):
                     state["is_chat_typing"] = False
 
             fsm_inv_chk = str(state.get("target_fsm", "IDLE"))
+            if not is_party_on and (
+                state.get("req_party_buff", False) or
+                state.get("party_buff_status", "IDLE") != "IDLE" or
+                state.get("is_active_standby", False) or
+                state.get("help_requester", False) or
+                state.get("helping_who") is not None or
+                fsm_inv_chk in ["PARTY_WAIT", "PARTY_RETREAT_NAV", "PARTY_MPTAM_FLEE_NAV", "PARTY_ACTIVE_STANDBY", "PARTY_BUFF_L_DONE", "SQUAD_WAIT"]
+            ):
+                state["req_party_buff"] = False
+                state["party_buff_status"] = "IDLE"
+                state["is_active_standby"] = False
+                state["standby_reason"] = ""
+                state["retreat_reason"] = ""
+                state["designated_base_node"] = None
+                state["help_requester"] = False
+                state["helping_who"] = None
+                if fsm_inv_chk in ["PARTY_WAIT", "PARTY_RETREAT_NAV", "PARTY_MPTAM_FLEE_NAV", "PARTY_ACTIVE_STANDBY", "PARTY_BUFF_L_DONE", "SQUAD_WAIT"]:
+                    state["target_fsm"] = "IDLE"
+                    state["dungeon_global_path"] = []
+                    state["current_target_node"] = None
+                    fsm_inv_chk = "IDLE"
+                dprint(key, "🔄 [파티모드 해제 정리] 파티 대기/팟바람/헬프 상태를 해제하고 단독 모드로 전환합니다.")
+
             is_ui_busy_for_chat = (
                 fsm_inv_chk.startswith("CHAT_RECOVER") or
                 fsm_inv_chk.startswith("TOWN_MAINT") or
@@ -12159,7 +12252,7 @@ def ai_commander_worker(target_pc):
                 except Exception:
                     pass
 
-            my_inv_grp = str(settings.get("invite_group", "선택안함"))
+            my_inv_grp = str(settings.get("invite_group", "선택안함")) if is_party_on else "선택안함"
             my_dng_fam, _ = _get_dungeon_family_and_floor(active_dungeon)
             my_char_name = str(settings.get("char_name", "")).strip()
 
@@ -14745,6 +14838,17 @@ def ai_commander_worker(target_pc):
                                     dprint(key, f"💀 [사망 절대 감지] 0.5초 연속 감지 확정! 모든 행동 강제 셧다운! 리스타트 광클 모드 진입!")
                                     state["death_detect_start"] = 0
 
+                                    if state.pop("chukssoon_entry_in_progress", False):
+                                        fail_dng = state.pop("chukssoon_entry_dng", active_dungeon) or active_dungeon
+                                        state["entry_fail_wait_60s"] = True
+                                        state["entry_fail_wait_reason"] = f"{fail_dng} 진입 중 사망"
+                                        report_alert_to_cc(
+                                            key, "ENTRY_FAIL", "사냥터 진입실패(사망)",
+                                            f"[{fail_dng}] 축순 사냥터 진입 중 사망 감지 ➔ 정비 완료 후 재진입 전 60초 대기",
+                                            force=True
+                                        )
+                                        dprint(key, f"🚨 [축순 사냥터 진입실패(사망)] {fail_dng} 진입 중 사망! 커맨드컴 보고 완료 ➔ 정비 후 출발 전 60초 대기를 예약합니다.")
+
                                     pc_num_str = current_pc_num if current_pc_num else "1"
                                     threading.Thread(target=play_tts_alert, args=(f"{pc_num_str}번 die",), daemon=True).start()
 
@@ -14917,11 +15021,23 @@ def ai_commander_worker(target_pc):
                 buff_ret_abs = str(state.get("buff_return_fsm", ""))
                 hk_ret_abs = str(state.get("hk_return_fsm", ""))
 
-                is_safe_in_town = (fsm_for_abs.startswith("TOWN_MAINT") and fsm_for_abs != "TOWN_MAINT_NORMAL_RETURN") or                                  fsm_for_abs.startswith("WEAPON_REPAIR_") or                                  (fsm_for_abs.startswith("BUFFING") and buff_ret_abs.startswith("TOWN_MAINT")) or                                  (fsm_for_abs.startswith("HK_HEAL_") and hk_ret_abs.startswith("TOWN_MAINT"))
+                is_chukssoon_entering = bool(fsm_for_abs == "TOWN_MAINT_RETURN" and state.get("chukssoon_entry_in_progress", False))
+                is_safe_in_town = (fsm_for_abs.startswith("TOWN_MAINT") and fsm_for_abs != "TOWN_MAINT_NORMAL_RETURN" and not is_chukssoon_entering) or                                  fsm_for_abs.startswith("WEAPON_REPAIR_") or                                  (fsm_for_abs.startswith("BUFFING") and buff_ret_abs.startswith("TOWN_MAINT")) or                                  (fsm_for_abs.startswith("HK_HEAL_") and hk_ret_abs.startswith("TOWN_MAINT"))
 
                 if abs_return_use and hp > 0.0 and hp <= abs_return_pct and not is_safe_in_town and fsm_for_abs not in ["SHUTDOWN_WAIT", "ABS_ESCAPE_VERIFY", "ABS_ESCAPE_F1_PREP"]:
                     if curr_time > state.get("abs_return_cd", 0):
                         dprint(key, f"🚨 [절대 귀환 발동] HP {hp:.1f}%! 절대귀환 기준치({abs_return_pct}%) 이하 감지. F8 주문서 소모 검증 모드로 즉시 탈출 시도!")
+
+                        if state.pop("chukssoon_entry_in_progress", False):
+                            fail_dng = state.pop("chukssoon_entry_dng", active_dungeon) or active_dungeon
+                            state["entry_fail_wait_60s"] = True
+                            state["entry_fail_wait_reason"] = f"{fail_dng} 진입 중 절대귀환(HP {hp:.1f}%)"
+                            report_alert_to_cc(
+                                key, "ENTRY_FAIL", "사냥터 진입실패(절대귀환)",
+                                f"[{fail_dng}] 축순 사냥터 진입 중 HP {hp:.1f}% 절대귀환 ➔ 정비 완료 후 재진입 전 60초 대기",
+                                force=True
+                            )
+                            dprint(key, f"🚨 [축순 사냥터 진입실패(절대귀환)] {fail_dng} 진입 중 HP {hp:.1f}%! 커맨드컴 보고 완료 ➔ 정비 후 출발 전 60초 대기를 예약합니다.")
 
                         if fsm_for_abs.startswith("BUFFING"):
                             b_info_abs = state.get("current_buff")
@@ -15204,8 +15320,8 @@ def ai_commander_worker(target_pc):
                                 raise ManualAbort()
 
                             curr_f = str(ai_states.get(key, {}).get("target_fsm", ""))
-                            # 💡 죽음뿐만 아니라 인증(CERTI) 모드 돌입 시에도 정비 스레드 즉각 자폭!
-                            if curr_f.startswith("DEATH_RESTART") or curr_f.startswith("CERTI_"):
+                            # 💡 죽음·인증·절대귀환(ABS_ESCAPE) 돌입 시에도 정비 스레드 즉각 자폭!
+                            if curr_f.startswith("DEATH_RESTART") or curr_f.startswith("CERTI_") or curr_f.startswith("ABS_ESCAPE"):
                                 raise ManualAbort()
 
                         class SafeTime:
@@ -16018,7 +16134,7 @@ def ai_commander_worker(target_pc):
                                     dng_name = current_settings.get(key, {}).get("party_dungeon_name", "") if is_party_for_leave else current_settings.get(key, {}).get("dungeon_name", "")
                                     if ai_states.get(key, {}).get("override_dungeon_name"):
                                         dng_name = ai_states[key]["override_dungeon_name"]
-                                    skip_ent_dungeons = ["개미굴"]
+                                    skip_ent_dungeons = [kw.lower() for kw in SKIP_ENT_DUNGEONS]
 
                                     for scroll_idx in range(50):
                                         found_any = False
@@ -16235,7 +16351,7 @@ def ai_commander_worker(target_pc):
                                 if ai_states.get(key, {}).get("override_dungeon_name"):
                                     dng_name = ai_states[key]["override_dungeon_name"]
 
-                                skip_ent_dungeons = ["개미굴"]
+                                skip_ent_dungeons = [kw.lower() for kw in SKIP_ENT_DUNGEONS]
 
                                 try: ent_qty = int(current_settings.get(key, {}).get("pick_ent", 0))
                                 except: ent_qty = 0
@@ -16624,6 +16740,7 @@ def ai_commander_worker(target_pc):
                                 ai_states[key]["last_haste_time"] = time.time()
                                 ai_states[key]["used_gangchol"] = True
                                 ai_states[key]["need_full_buff"] = True
+                                ai_states[key]["manual_force_6"] = False
                                 ai_states[key]["buff_full_reason"] = "강촐후재수령"
                                 ai_states[key]["is_real_buff_received"] = True
                                 ai_states[key]["real_buff_time"] = time.time()
@@ -16647,12 +16764,14 @@ def ai_commander_worker(target_pc):
                                 failed_angles = set()
                                 cycle_count = 0
 
-                                buff_force_full = bool(ai_states.get(key, {}).get("need_full_buff", False))
-                                buff_reason_str = str(ai_states.get(key, {}).get("buff_full_reason", "") or ("풀버프요청" if buff_force_full else "일반정비"))
+                                buff_manual_force_6 = bool(ai_states.get(key, {}).get("manual_force_6", False))
+                                buff_force_full = bool(ai_states.get(key, {}).get("need_full_buff", False) or buff_manual_force_6)
+                                buff_reason_str = str(ai_states.get(key, {}).get("buff_full_reason", "") or ("수동풀정비/스킵버프" if buff_manual_force_6 else ("풀버프요청" if buff_force_full else "일반정비")))
                                 buff_char_name = str(current_settings.get(key, {}).get("char_name", "")).strip()
                                 buff_sub_slot = int(globals().get("SUB_CHAR_SLOT", 0) or 0)
                                 buff_meta_kwargs = {
                                     "force_full": buff_force_full,
+                                    "manual_force_6": buff_manual_force_6,
                                     "buff_reason": buff_reason_str,
                                     "char_name": buff_char_name,
                                     "sub_slot": buff_sub_slot
@@ -16771,7 +16890,7 @@ def ai_commander_worker(target_pc):
                                     dprint(key, "🗺️ [버프 준비] 미니맵을 엽니다.")
                                     ensure_minimap_open(check_time=1.5, pre_teleport=False)
 
-                                    if "오땅" in dungeon_val or "event" in dungeon_val.lower():
+                                    if ("오땅" in dungeon_val or "event" in dungeon_val.lower()) and not buff_manual_force_6:
                                         dprint(key, "🔎 [오감지 자가 검증] 통제실을 호출하기 전, 내 몸에 헤이스트가 남아있는지 팩트 체크합니다.")
                                         time.sleep(0.5)
 
@@ -16829,7 +16948,7 @@ def ai_commander_worker(target_pc):
 
                                     with cc_cmd_queue.mutex: cc_cmd_queue.queue.clear()
 
-                                    dprint(key, f"📡 [커맨드 송신] 통제실에 버프를 최초 요청합니다! (ID: {char_id} | 사유: {buff_reason_str} | 풀6방강제: {buff_force_full})")
+                                    dprint(key, f"📡 [커맨드 송신] 통제실에 버프를 최초 요청합니다! (ID: {char_id} | 사유: {buff_reason_str} | 풀6방강제: {buff_force_full} | 수동6방고정: {buff_manual_force_6})")
                                     send_to_cc("REQ_BUFF", char_id=char_id, dungeon_name=dungeon_val, **buff_meta_kwargs)
 
                                     dprint(key, "⏳ [통신 대기] 통제실의 정상 수신 응답(CC_STATUS_OK)을 최대 30초간 기다립니다...")
@@ -17270,6 +17389,7 @@ def ai_commander_worker(target_pc):
                                 ai_states[key]["last_haste_time"] = exact_now - max(0.0, 7200.0 - final_rem_sec)
                                 ai_states[key]["used_gangchol"] = False
                                 ai_states[key]["need_full_buff"] = False
+                                ai_states[key]["manual_force_6"] = False
                                 ai_states[key]["buff_full_reason"] = ""
                                 ai_states[key]["is_real_buff_received"] = True
                                 ai_states[key]["real_buff_time"] = exact_now
@@ -17438,7 +17558,9 @@ def ai_commander_worker(target_pc):
                                         wait_with_heal(g_val(0.20, 0.30) if random.random() < 0.15 else g_val(0.12, 0.18))
 
                                     if found:
-                                        wait_with_heal(g_val(1.5, 2.5))
+                                        ai_states[key]["chukssoon_entry_in_progress"] = True
+                                        ai_states[key]["chukssoon_entry_dng"] = dungeon_name
+                                        wait_with_heal(g_val(0.75, 1.25))
 
                                         dprint(key, "🛡️ [생존 셋팅] 텔레포트 완료. 즉시 F1 탭으로 복귀합니다.")
                                         send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
@@ -17644,6 +17766,7 @@ def ai_commander_worker(target_pc):
 
                                         if key in ai_states: ai_states[key]["debug_door_pos"] = None
 
+                                        ai_states[key]["chukssoon_entry_in_progress"] = False
                                         if door_found_and_moving:
                                             ai_states[key].update({
                                                 "target_fsm": "IDLE", "town_done_logged": False,
@@ -17731,7 +17854,9 @@ def ai_commander_worker(target_pc):
                                         wait_with_heal(g_val(0.20, 0.30) if random.random() < 0.15 else g_val(0.12, 0.18))
 
                                     if found:
-                                        wait_with_heal(g_val(1.5, 2.5))
+                                        ai_states[key]["chukssoon_entry_in_progress"] = True
+                                        ai_states[key]["chukssoon_entry_dng"] = dungeon_name
+                                        wait_with_heal(g_val(0.75, 1.25))
 
                                         dprint(key, "🛡️ [생존 셋팅] 텔레포트 완료. 즉시 F1 탭으로 복귀합니다.")
                                         send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
@@ -17984,6 +18109,7 @@ def ai_commander_worker(target_pc):
 
                                         if key in ai_states: ai_states[key]["debug_door_pos"] = None
 
+                                        ai_states[key]["chukssoon_entry_in_progress"] = False
                                         if door_found_and_moving:
                                             ai_states[key].update({
                                                 "target_fsm": "IDLE", "town_done_logged": False,
@@ -19036,6 +19162,8 @@ def ai_commander_worker(target_pc):
                                             wait_with_heal(g_val(0.20, 0.30) if random.random() < 0.15 else g_val(0.12, 0.18))
 
                                     if found:
+                                        ai_states[key]["chukssoon_entry_in_progress"] = True
+                                        ai_states[key]["chukssoon_entry_dng"] = dungeon_name
                                         if not is_veranda_test:
                                             wait_with_heal(g_val(1.8, 2.5))
                                         else:
@@ -19297,6 +19425,7 @@ def ai_commander_worker(target_pc):
                                         if key in ai_states: ai_states[key]["debug_door_pos"] = None
 
                                         if door_found_and_entered:
+                                            ai_states[key]["chukssoon_entry_in_progress"] = False
                                             if "4-" in dungeon_name or "4층" in dungeon_name:
                                                 ai_states[key]["override_dungeon_name"] = "사던 3to4"
                                                 dprint(key, "🚀 [사던 4층 진격 개시] 3층 진입 확인 완료! '사던 3to4' 네비게이션을 가동합니다.")
@@ -19314,6 +19443,7 @@ def ai_commander_worker(target_pc):
                                             ai_states[key]["cooldown"] = time.time() + 1.0
                                         else:
                                             if is_sadeon_2f:
+                                                ai_states[key]["chukssoon_entry_in_progress"] = False
                                                 dprint(key, "⚠️ [사던 2층 베란다 진입 실패] 2층 포탈 진입 실패로 귀환(F8) 후 재정비합니다.")
                                                 send_keyboard_key(p_serial, p_lock, 201, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 201, 0, is_manual=True)
                                                 ai_states[key]["reentry_retry_cnt"] = 0
@@ -19644,6 +19774,7 @@ def ai_commander_worker(target_pc):
                                                             dprint(key, f"🎉 [{floor_lbl_bk} 던전책 직행 착지 확인] 즉시 {floor_lbl_bk} 사냥/Zone 이동을 시작합니다!")
                                                             break
 
+                                                    ai_states[key]["chukssoon_entry_in_progress"] = False
                                                     ai_states[key].pop("override_dungeon_name", None)
                                                     ai_states[key].update({
                                                         "entered_target_floor": True,
@@ -19699,7 +19830,7 @@ def ai_commander_worker(target_pc):
 
                         except ManualAbort:
                             curr_f_abort = str(ai_states.get(key, {}).get("target_fsm", ""))
-                            if curr_f_abort.startswith("CERTI_") or curr_f_abort.startswith("DEATH_RESTART"):
+                            if curr_f_abort.startswith("CERTI_") or curr_f_abort.startswith("DEATH_RESTART") or curr_f_abort.startswith("ABS_ESCAPE"):
                                 dprint(key, f"🛑 [정비 스레드 양보] 최우선 모드({curr_f_abort}) 진입 확인! 상태를 덮어쓰지 않고 정비 스레드만 즉시 종료합니다.")
                             elif not ai_states.get(key, {}).get("is_hunt_active", False):
                                 dprint(key, "🛑 [정비 스레드 셧다운] 사냥 정지 확인! IDLE 상태로 전환합니다.")
@@ -19713,12 +19844,14 @@ def ai_commander_worker(target_pc):
                             import traceback
                             traceback.print_exc()
                             curr_f_err = str(ai_states.get(key, {}).get("target_fsm", ""))
-                            if not curr_f_err.startswith("CERTI_") and not curr_f_err.startswith("DEATH_RESTART"):
+                            if not curr_f_err.startswith("CERTI_") and not curr_f_err.startswith("DEATH_RESTART") and not curr_f_err.startswith("ABS_ESCAPE"):
                                 dprint(key, f"❌ 마을 정비 중 에러 발생: {e} (IDLE 튕김 방어 및 3초 대기 후 정비 재시작)")
                                 import time as builtin_time
                                 ai_states[key]["target_fsm"] = "SHUTDOWN_WAIT"
                                 ai_states[key]["shutdown_timer"] = builtin_time.time() + 3.0
                         finally:
+                            if step_name == "RETURN_HUNT":
+                                ai_states[key]["chukssoon_entry_in_progress"] = False
                             ai_states[key]["town_thread_running"] = False
 
                     if curr_time >= state.get("cooldown", 0):
@@ -19807,11 +19940,7 @@ def ai_commander_worker(target_pc):
                                     "F11": (f6_cx + s_size, f6_cy + s_size)
                                 }
 
-                                dng_name_hk = current_settings.get(key, {}).get("dungeon_name", "")
-                                try: ent_qty_chk = int(current_settings.get(key, {}).get("pick_ent", 0))
-                                except: ent_qty_chk = 0
-
-                                if ent_qty_chk > 0 and not any(kw in dng_name_hk for kw in ["개미굴", "오땅"]):
+                                if should_check_ent_slot(key, gui_target_dungeon):
                                     slots_coord["F10"] = (f6_cx, f6_cy + s_size)
 
                                 pad = 10
@@ -20052,7 +20181,7 @@ def ai_commander_worker(target_pc):
                                         if curr_time > state.get("buff_blessed_time", 0): buffs_to_cast.append({"key": KEY_F8, "page": 2, "double": False, "name": "blessed", "dur": BUFF_DUR_BLESSED})
 
                                     if "3셋트" in b_set or "4셋트" in b_set:
-                                        is_leader_lock_m = bool(settings.get("is_party_inviter", False))
+                                        is_leader_lock_m = bool(settings.get("is_party_inviter", False) and settings.get("invite_group", "선택안함") != "선택안함")
                                         if not is_leader_lock_m:
                                             if curr_time > state.get("buff_element_time", 0): buffs_to_cast.append({"key": KEY_F6, "page": 2, "double": False, "name": "element", "dur": 1200.0})
 
@@ -20103,7 +20232,8 @@ def ai_commander_worker(target_pc):
                         elif fsm_town == "TOWN_MAINT_ROUTE_CHECK":
                             last_haste = state.get("last_haste_time", 0)
                             haste_elapsed = curr_time - last_haste
-                            need_full = bool(state.get("need_full_buff", False))
+                            manual_force_6 = bool(state.get("manual_force_6", False))
+                            need_full = bool(state.get("need_full_buff", False) or manual_force_6)
 
                             dng_name_for_buff = settings.get("dungeon_name", "")
                             if "사던" in dng_name_for_buff or "silver" in dng_name_for_buff.lower():
@@ -20284,6 +20414,7 @@ def ai_commander_worker(target_pc):
                             state["town_inv_cleaned_once"] = False
                             state["town_wh_visited_for_weight"] = False
                             state["town_mp_rest_done"] = False
+                            state["manual_force_6"] = False
 
                             if mp < 12.0:
                                 dprint(key, f"💤 [사냥터 출발 전 엠탐] MP가 12% 미만({mp:.1f}%)입니다. 제자리에서 60%까지 엠탐을 실시합니다.")
@@ -20315,9 +20446,49 @@ def ai_commander_worker(target_pc):
                                 state["cooldown"] = curr_time + 0.1
                                 continue
 
+                            if state.pop("entry_fail_wait_60s", False):
+                                wait_reason = state.pop("entry_fail_wait_reason", "사냥터 진입실패")
+                                state["entry_fail_wait_start"] = curr_time
+                                state["entry_fail_wait_last_log"] = curr_time
+                                state["target_fsm"] = "TOWN_MAINT_ENTRY_FAIL_WAIT"
+                                state["cooldown"] = curr_time + 0.1
+                                dprint(key, f"⏳ [진입실패 60초 대기 시작] ({wait_reason}) 모든 정비 완료! 사용자 수동 조작을 위해 60초간 대기 후 사냥터 재진입을 시도합니다.")
+                                continue
+
                             if not state.get("town_thread_running", False):
                                 state["town_thread_running"] = True
                                 threading.Thread(target=maint_worker_thread, args=("RETURN_HUNT",), daemon=True).start()
+
+                        elif fsm_town == "TOWN_MAINT_ENTRY_FAIL_WAIT":
+                            wait_elapsed = curr_time - state.get("entry_fail_wait_start", curr_time)
+                            rem_wait = 60.0 - wait_elapsed
+                            if rem_wait <= 0.0:
+                                dprint(key, "⏰ [진입실패 60초 대기 완료] 수동 개입 없음 확인! 축순으로 사냥터 재진입을 다시 시도합니다.")
+                                state["target_fsm"] = "TOWN_MAINT_RETURN"
+                                state["cooldown"] = curr_time + 0.1
+                            else:
+                                if curr_time - state.get("entry_fail_wait_last_log", 0.0) >= 10.0:
+                                    dprint(key, f"⏳ [진입실패 수동 대기 중] 재진입까지 약 {int(math.ceil(rem_wait))}초 남음... (수동 개입 시 화면 클릭)")
+                                    state["entry_fail_wait_last_log"] = curr_time
+
+                                need_heal = hp <= settings.get("heal_percent", 70.0)
+                                if need_heal and curr_time > state.get("heal_cd", 0):
+                                    released_key = False
+                                    if state.get("body_held", False):
+                                        if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 0)
+                                        state["body_held"] = False
+                                        released_key = True
+                                    if released_key:
+                                        state["cooldown"] = curr_time + 0.05
+                                        continue
+                                    if mp >= 12.0:
+                                        pico_queues[key].put({"action": "HEAL"})
+                                        state["heal_cd"] = curr_time + g_time(1.2, 1.8, key)
+                                        state["cooldown"] = max(state.get("cooldown", 0), curr_time + 0.2)
+                                    else:
+                                        state["heal_cd"] = curr_time + 3.0
+                                else:
+                                    state["cooldown"] = curr_time + 0.5
 
                         elif fsm_town == "TOWN_MAINT_REENTRY_WAIT":
                             if curr_time - state.get("reentry_wait_start", curr_time) > 30.0:
@@ -21264,13 +21435,9 @@ def ai_commander_worker(target_pc):
                     "F12": (f6_cx + s_size * 2, f6_cy + s_size)
                 }
 
-                dng_name_dbg = current_settings.get(key, {}).get("dungeon_name", "")
-                try: ent_qty_dbg = int(current_settings.get(key, {}).get("pick_ent", 0))
-                except: ent_qty_dbg = 0
-
                 ignore_slots_dbg = ["F5", "F12"]
 
-                if ent_qty_dbg <= 0 or any(kw in dng_name_dbg for kw in ["개미굴", "오땅"]):
+                if not should_check_ent_slot(key, active_dungeon):
                     ignore_slots_dbg.append("F10")
 
                 for s_name, (cx, cy) in slots_debug.items():
@@ -26225,7 +26392,7 @@ def ai_commander_worker(target_pc):
                     if curr_time > state.get("buff_blessed_time", 0): expired_buffs.append({"name": "blessed", "page": 2, "key": KEY_F8, "double": False, "dur": BUFF_DUR_BLESSED})
 
                 if "3셋트" in b_set or "4셋트" in b_set:
-                    is_leader_lock_f = bool(settings.get("is_party_inviter", False))
+                    is_leader_lock_f = bool(settings.get("is_party_inviter", False) and settings.get("invite_group", "선택안함") != "선택안함")
                     if not is_leader_lock_f:
                         if curr_time > state.get("buff_element_time", 0): expired_buffs.append({"name": "element", "page": 2, "key": KEY_F6, "double": False, "dur": 1200.0})
 
@@ -26279,7 +26446,7 @@ def ai_commander_worker(target_pc):
                             pre_cands.append({"name": "blessed", "page": 2, "key": KEY_F8, "double": False, "dur": DUR_BLESSED, "rem": rem})
 
                     if "3셋트" in b_set or "4셋트" in b_set:
-                        is_leader_lock_f = bool(settings.get("is_party_inviter", False))
+                        is_leader_lock_f = bool(settings.get("is_party_inviter", False) and settings.get("invite_group", "선택안함") != "선택안함")
                         if not is_leader_lock_f:
                             rem = max(0, state.get("buff_element_time", 0) - curr_time)
                             if 0 < rem < 1200.0 * 0.33:
@@ -27869,7 +28036,7 @@ def ai_commander_worker(target_pc):
                             if (165 - target_x) < (150 - target_y): target_x = 165
                             else: target_y = 150
 
-                        if curr_time >= state.get("astar_loot_click_cd", 0):
+                        if curr_time >= state.get("astar_loot_click_cd", 0) and not state.get("hw_busy", False) and pico_queues[key].empty():
                             real_cursor = find_cursor_pos(img_bgr, last_pos=(cur_x, cur_y), check_circle=False, allow_full_scan=True)
                             if real_cursor:
                                 cur_x, cur_y = real_cursor[0], real_cursor[1]
@@ -29823,12 +29990,10 @@ def ai_commander_worker(target_pc):
                             "F11": (f6_cx + s_size, f6_cy + s_size)
                         }
 
-                        dng_name_hk = current_settings.get(key, {}).get("dungeon_name", "")
-                        try: ent_qty_chk = int(current_settings.get(key, {}).get("pick_ent", 0))
-                        except: ent_qty_chk = 0
-
-                        if ent_qty_chk > 0 and not any(kw in dng_name_hk for kw in ["개미굴", "오땅"]):
+                        if should_check_ent_slot(key, active_dungeon):
                             slots_coord["F10"] = (f6_cx, f6_cy + s_size)
+                        elif "hk_missing_timers" in state:
+                            state["hk_missing_timers"].pop("F10", None)
 
                         if "hk_ban_list" not in state: state["hk_ban_list"] = {}
                         if "hk_missing_timers" not in state: state["hk_missing_timers"] = {}
@@ -34243,7 +34408,7 @@ def sync_gui_vars(schedule_next=True):
                 "is_puller": _is_puller,
                 "is_party_inviter": _is_inviter,
                 "party_group": v["party_group"].get(),
-                "invite_group": v["invite_group"].get() if "invite_group" in v else "선택안함",
+                "invite_group": (v["invite_group"].get() if ((_use_hunt or _use_fixed) and "invite_group" in v) else "선택안함"),
                 "char_name": v["char_name"].get().strip() if "char_name" in v else "",
                 "party_dungeon_name": v["party_dungeon_name"].get(),
                 "dungeon_name": v["dungeon_name"].get(),
@@ -34326,7 +34491,7 @@ def sync_gui_vars(schedule_next=True):
                 "sell_qty": si(v, "sell_qty", 50.0),
                 "pick_arrow": si(v, "pick_arrow", 5000.0),
                 "pick_teleport": si(v, "pick_teleport", 20.0),
-                "pick_ent": si(v, "pick_ent", 10.0),
+                "pick_ent": si(v, "pick_ent", 0.0),
                 "pick_bluepot": si(v, "pick_bluepot", 0.0),
                 "use_cc_buff": v["use_cc_buff"].get(),
                 "buff_mp_pct": sf(v, "buff_mp_pct", 50.0),
@@ -34452,6 +34617,9 @@ def toggle_individual_hunt(key):
         state["is_active_standby"] = False
         state["designated_base_node"] = None
         state["is_combat_emergency_buff"] = False
+        state["manual_force_6"] = False
+        state["chukssoon_entry_in_progress"] = False
+        state["entry_fail_wait_60s"] = False
         state["non_ingame_freeze"] = False
         state["auto_recover_from_desktop"] = False
         state["desktop_recover_fail_times"] = []
@@ -34499,6 +34667,9 @@ def toggle_individual_hunt(key):
         with pico_queues[key].mutex: pico_queues[key].queue.clear()
 
         state["target_fsm"] = "IDLE" # 💡 인증(CERTI) 등 진행 중이던 모든 FSM 즉시 초기화
+        state["manual_force_6"] = False
+        state["chukssoon_entry_in_progress"] = False
+        state["entry_fail_wait_60s"] = False
         state["certi_last_box"] = None
         state["certi_from_closed_game"] = False # 💡 수동 웹인증 버튼 잔여 플래그 완전 초기화!
 
@@ -34853,6 +35024,9 @@ def switch_profile_mode(target_slot=None, from_remote=False):
         if loaded_b.get("_real_buff_elapsed") is not None:
             st["real_buff_time"] = max(0.0, curr_t - float(loaded_b["_real_buff_elapsed"]))
         st["need_full_buff"] = bool(loaded_b.get("_need_full_buff", False))
+        st["manual_force_6"] = False
+        st["chukssoon_entry_in_progress"] = False
+        st["entry_fail_wait_60s"] = False
         st["buff_full_reason"] = str(loaded_b.get("_buff_full_reason", ""))
         st["dungeon_map_pos"] = None
         st["dungeon_last_map_pos"] = None
@@ -35410,7 +35584,7 @@ for i, pc in enumerate(MINI_PCS):
                     "is_sub": is_sub_me,
                     "is_wind": bool(my_v["is_party_inviter"].get()) and not is_sub_me,
                     "curr_dng": actual_my_dng,
-                    "curr_inv": my_v["invite_group"].get().strip(),
+                    "curr_inv": my_v["invite_group"].get().strip() if is_p_on_me else "선택안함",
                     "reserved_dng": res_my_dng,
                     "reserved_inv": res_my_inv,
                     "override_dng": ovr_my_dng
@@ -37172,6 +37346,9 @@ for i, pc in enumerate(MINI_PCS):
                 ai_states[target_key]["shop_sell_step"] = 1
                 ai_states[target_key]["already_at_weapon_shop"] = False
                 ai_states[target_key]["last_haste_time"] = 0.0
+                ai_states[target_key]["need_full_buff"] = True
+                ai_states[target_key]["manual_force_6"] = True
+                ai_states[target_key]["buff_full_reason"] = "수동풀정비"
 
                 ai_states[target_key]["town_hk_checked"] = False
                 ai_states[target_key]["town_hk_f1_pressed"] = 0
@@ -37209,6 +37386,9 @@ for i, pc in enumerate(MINI_PCS):
                 ai_states[target_key]["is_attacking"] = False
                 ai_states[target_key]["arrow_is_firing"] = False
                 ai_states[target_key]["town_thread_running"] = False
+                ai_states[target_key]["manual_force_6"] = False
+                ai_states[target_key]["chukssoon_entry_in_progress"] = False
+                ai_states[target_key]["entry_fail_wait_60s"] = False
 
                 ai_states[target_key]["target_fsm"] = "TOWN_MAINT_RETURN"
                 ai_states[target_key]["cooldown"] = time.time() + 0.1
@@ -37240,6 +37420,10 @@ for i, pc in enumerate(MINI_PCS):
                 ai_states[target_key]["is_attacking"] = False
                 ai_states[target_key]["arrow_is_firing"] = False
                 ai_states[target_key]["town_thread_running"] = False
+                ai_states[target_key]["last_haste_time"] = 0.0
+                ai_states[target_key]["need_full_buff"] = True
+                ai_states[target_key]["manual_force_6"] = True
+                ai_states[target_key]["buff_full_reason"] = "수동스킵버프"
 
                 ai_states[target_key]["target_fsm"] = "TOWN_MAINT_BUFF"
                 ai_states[target_key]["cooldown"] = time.time() + 0.1
