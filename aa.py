@@ -17354,7 +17354,10 @@ def ai_commander_worker(target_pc):
                                                             my = int(M["m01"] / M["m00"]) + 4
                                                             dx, dy = mx - 70, my - 62
                                                             dist = math.hypot(dx, dy)
-                             if best_dist > 3.0: return math.atan2(best_dy, best_dx)
+                                                            if dist < best_dist:
+                                                                best_dist, best_dx, best_dy, found_target = dist, dx, dy, True
+                                                if found_target:
+                                                    if best_dist > 3.0: return math.atan2(best_dy, best_dx)
                                                     else: return "ARRIVED"
                                     return None
 
@@ -17380,13 +17383,6 @@ def ai_commander_worker(target_pc):
                                             time.sleep(g_val(0.30, 0.45))
                                             return 0.0, True
                                     return no_marker_start, False
-
-                                if "개미굴" in dungeon_name:                               if dist < best_dist:
-                                                                best_dist, best_dx, best_dy, found_target = dist, dx, dy, True
-                                                if found_target:
-                                                    if best_dist > 3.0: return math.atan2(best_dy, best_dx)
-                                                    else: return "ARRIVED"
-                                    return None
 
                                 if "개미굴" in dungeon_name:
                                     import re
@@ -18774,8 +18770,7 @@ def ai_commander_worker(target_pc):
                                                         wait_with_heal(0.2)
 
                                                     if entry_success:
-                                                        ensure_minimap_open(check_time=1.5, pre_teleport=False)
-                                                        dprint(key, "🛡️ [생존 셋팅] 미니맵 확인 완료. 즉시 F1 탭으로 복귀합니다.")
+                                                        dprint(key, "🛡️ [생존 셋팅] 입장 확인 완료. 즉시 F1 탭으로 복귀합니다.")
                                                         send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
                                                         wait_with_heal(g_val(0.2, 0.4))
 
