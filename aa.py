@@ -17354,7 +17354,34 @@ def ai_commander_worker(target_pc):
                                                             my = int(M["m01"] / M["m00"]) + 4
                                                             dx, dy = mx - 70, my - 62
                                                             dist = math.hypot(dx, dy)
-                                                            if dist < best_dist:
+                             if best_dist > 3.0: return math.atan2(best_dy, best_dx)
+                                                    else: return "ARRIVED"
+                                    return None
+
+                                def check_and_rescue_minimap(no_marker_start, rescued_flag):
+                                    if rescued_flag:
+                                        return 0.0, True
+                                    scr_m = latest_frames.get(key)
+                                    if scr_m is not None and scr_m.shape[0] >= 125 and scr_m.shape[1] >= 140:
+                                        if check_minimap_marker_exists(scr_m[0:125, 0:140]):
+                                            return 0.0, False
+                                        now_m = time.time()
+                                        if no_marker_start == 0.0:
+                                            return now_m, False
+                                        if now_m - no_marker_start >= 3.0:
+                                            dprint(key, "⚠️ [도착 후 미니맵 미감지 3초] 출발 전 Ctrl+M 누락 의심 ➔ Ctrl+M 1회로 미니맵을 복구합니다.")
+                                            send_keyboard_key(p_serial, p_lock, 128, 1, is_manual=True)
+                                            time.sleep(g_val(0.04, 0.08))
+                                            send_keyboard_key(p_serial, p_lock, 109, 1, is_manual=True)
+                                            time.sleep(g_val(0.08, 0.12))
+                                            send_keyboard_key(p_serial, p_lock, 109, 0, is_manual=True)
+                                            time.sleep(g_val(0.04, 0.08))
+                                            send_keyboard_key(p_serial, p_lock, 128, 0, is_manual=True)
+                                            time.sleep(g_val(0.30, 0.45))
+                                            return 0.0, True
+                                    return no_marker_start, False
+
+                                if "개미굴" in dungeon_name:                               if dist < best_dist:
                                                                 best_dist, best_dx, best_dy, found_target = dist, dx, dy, True
                                                 if found_target:
                                                     if best_dist > 3.0: return math.atan2(best_dy, best_dx)
@@ -17417,8 +17444,6 @@ def ai_commander_worker(target_pc):
                                     if found:
                                         wait_with_heal(g_val(1.5, 2.5))
 
-                                        ensure_minimap_open(check_time=1.5, pre_teleport=False)
-
                                         dprint(key, "🛡️ [생존 셋팅] 텔레포트 완료. 즉시 F1 탭으로 복귀합니다.")
                                         send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
                                         wait_with_heal(g_val(0.2, 0.4))
@@ -17428,6 +17453,7 @@ def ai_commander_worker(target_pc):
                                         door_found_and_moving = False
                                         evade_flip = 1
                                         global_start_t = time.time()
+                                        ant_no_mm_start, ant_mm_rescued = 0.0, False
 
                                         last_target_dist = 9999.0
                                         stuck_timer = time.time()
@@ -17435,6 +17461,7 @@ def ai_commander_worker(target_pc):
 
                                         while time.time() - global_start_t < 120.0:
                                             wait_with_heal(0.1)
+                                            ant_no_mm_start, ant_mm_rescued = check_and_rescue_minimap(ant_no_mm_start, ant_mm_rescued)
 
                                             img_path = "qq/ant/ant_in.png"
                                             if os.path.exists(img_path):
@@ -17709,7 +17736,6 @@ def ai_commander_worker(target_pc):
 
                                     if found:
                                         wait_with_heal(g_val(1.5, 2.5))
-                                        ensure_minimap_open(check_time=1.5, pre_teleport=False)
 
                                         dprint(key, "🛡️ [생존 셋팅] 텔레포트 완료. 즉시 F1 탭으로 복귀합니다.")
                                         send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
@@ -17719,12 +17745,14 @@ def ai_commander_worker(target_pc):
 
                                         door_found_and_moving = False
                                         global_start_t = time.time()
+                                        giran_no_mm_start, giran_mm_rescued = 0.0, False
 
                                         state["giran_step"] = "CALC_MOVE"
                                         state["giran_action_time"] = time.time()
 
                                         while time.time() - global_start_t < 120.0:
                                             wait_with_heal(0.1)
+                                            giran_no_mm_start, giran_mm_rescued = check_and_rescue_minimap(giran_no_mm_start, giran_mm_rescued)
                                             curr_time = time.time()
 
                                             if state.get("dungeon_map_pos") is not None:
@@ -18914,8 +18942,6 @@ def ai_commander_worker(target_pc):
                                             dprint(key, "⏳ 입장 클릭 완료! 2~3초 대기합니다.")
                                             wait_with_heal(g_val(2.0, 3.0))
 
-                                            ensure_minimap_open(check_time=1.5, pre_teleport=False)
-
                                             dprint(key, "🛡️ [생존 셋팅] 텔레포트 완료. 즉시 F1 탭으로 복귀합니다.")
                                             send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
                                             wait_with_heal(g_val(0.2, 0.4))
@@ -19017,7 +19043,8 @@ def ai_commander_worker(target_pc):
                                     if found:
                                         if not is_veranda_test:
                                             wait_with_heal(g_val(1.8, 2.5))
-                                        ensure_minimap_open(check_time=1.5, pre_teleport=False)
+                                        else:
+                                            ensure_minimap_open(check_time=1.5, pre_teleport=False)
 
                                         dprint(key, "🛡️ [생존 셋팅] 베란다 확인 완료. 즉시 F1 탭으로 복귀합니다.")
                                         send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
@@ -19120,9 +19147,11 @@ def ai_commander_worker(target_pc):
                                         arrived_try_idx = 0
                                         s3_60s_alerted = False
                                         veranda_timeout_sec = 90.0 if is_sadeon_2f else 180.0
+                                        s3_no_mm_start, s3_mm_rescued = 0.0, False
 
                                         while time.time() - global_start_t < veranda_timeout_sec:
                                             wait_with_heal(0.1)
+                                            s3_no_mm_start, s3_mm_rescued = check_and_rescue_minimap(s3_no_mm_start, s3_mm_rescued)
 
                                             if not is_sadeon_2f and not s3_60s_alerted and (time.time() - global_start_t >= 60.0):
                                                 s3_60s_alerted = True
