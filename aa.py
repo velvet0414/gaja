@@ -2294,10 +2294,15 @@ CONFIG_SYNC_GROUPS = {
     ]
 }
 
+def is_giran_4f_dng(dng_str):
+    """기란 4층(기란 4층, 기란 4-1~ 등) 여부를 판별하는 공통 헬퍼"""
+    s = str(dng_str or "").strip()
+    return ("기란" in s or "기던" in s or "giran" in s.lower()) and ("4층" in s or "4-" in s or "giran4" in s.lower())
+
 SYNC_DUNGEON_OPTIONS = [
     "모든사냥터",
     "본던 1층", "본던 2층", "본던 3층", "본던 4층", "본던 5층", "본던 6층", "본던 7층",
-    "수던 (전체)", "개미굴 (전체)", "기란 (전체)", "사던 (전체)", "오땅 (전체)"
+    "수던 (전체)", "개미굴 (전체)", "기란 (전체)", "기란 4층", "사던 (전체)", "오땅 (전체)"
 ]
 
 def check_sync_dng_filter(target_filter, my_gui_dng):
@@ -2334,7 +2339,13 @@ def check_sync_dng_filter(target_filter, my_gui_dng):
     for kw in ["개미굴", "기란", "사던", "오땅"]:
         if kw in target_filter:
             if kw == "기란":
-                return ("기란" in my_gui_dng or "기던" in my_gui_dng)
+                if not ("기란" in my_gui_dng or "기던" in my_gui_dng or "giran" in my_gui_dng.lower()):
+                    return False
+                f_nums = re.findall(r'\d+', target_filter)
+                m_nums = re.findall(r'\d+', my_gui_dng)
+                if f_nums and m_nums:
+                    return int(f_nums[0]) == int(m_nums[0])
+                return True
             return (kw in my_gui_dng)
 
     return (target_filter == my_gui_dng)
@@ -3341,6 +3352,7 @@ EVADE_MAP = {
 DUNGEON_ASSETS = {
     "기란 1층": {"map": "giran/giran_full_map_topdown.png", "graph": "giran/giran1f_graph.json", "model": "giran/best.pt"},
     "기란 2층": {"map": "giran/giran2map.png", "graph": "giran/giran2f_graph.json", "model": "giran/best.pt"},
+    "기란 4층": {"map": "giran/giran4map.png", "graph": "giran/giran4f_graph.json", "model": "giran/best.pt"},
     **{f"개미굴 {f}층": {"map": f"ant/ant{f}map.png", "graph": f"ant/ant{f}_graph.json", "model": "ant/ant.pt"} for f in range(1, 9)},
     "사던 2층": {"map": "silver/silver2map.png", "graph": "silver/silver2.json", "model": "silver/silver.pt"},
     "사던 3층": {"map": "silver/silver3map.png", "graph": "silver/silver3.json", "model": "silver/silver.pt"},
@@ -3586,7 +3598,7 @@ def get_robust_map_pos(img_bgr, full_map_edges_ref, last_pos=None, allow_full_sc
             
         is_sadeon_map = ("사던" in current_dng or "silver" in current_dng.lower())
         is_bondon = False
-        if "본던" in current_dng or "gludio" in current_dng.lower() or is_sadeon_map:
+        if "본던" in current_dng or "gludio" in current_dng.lower() or is_sadeon_map or is_giran_4f_dng(current_dng):
             is_bondon = True
             OFFSET_X = 1
             OFFSET_Y = 1
@@ -3872,13 +3884,13 @@ def check_line_of_sight(map_gray, start_point, end_point, margin_steps=3):
 
     if map_gray is None: return True
 
-    # 💡 글로벌 변수에서 현재 사냥터가 본던(gludio)인지 팩트 체크 (사던은 벽 테두리 오판 방지를 위해 표준 임계값 50 사용)
+    # 💡 글로벌 변수에서 현재 사냥터가 본던(gludio)/기란 4층인지 팩트 체크 (사던은 벽 테두리 오판 방지를 위해 표준 임계값 50 사용)
     is_bondon = False
     try:
         current_dng = current_settings.get(TARGET_PC_KEY, {}).get("dungeon_name", "")
         if TARGET_PC_KEY in ai_states and ai_states[TARGET_PC_KEY].get("override_dungeon_name"):
             current_dng = ai_states[TARGET_PC_KEY]["override_dungeon_name"]
-        if "본던" in current_dng or "gludio" in current_dng.lower():
+        if "본던" in current_dng or "gludio" in current_dng.lower() or is_giran_4f_dng(current_dng):
             is_bondon = True
     except:
         pass
@@ -4039,7 +4051,7 @@ def check_item_line_of_sight(map_gray, start_point, end_point, threshold=1):
         current_dng = current_settings.get(TARGET_PC_KEY, {}).get("dungeon_name", "")
         if TARGET_PC_KEY in ai_states and ai_states[TARGET_PC_KEY].get("override_dungeon_name"):
             current_dng = ai_states[TARGET_PC_KEY]["override_dungeon_name"]
-        if "본던" in current_dng or "gludio" in current_dng.lower():
+        if "본던" in current_dng or "gludio" in current_dng.lower() or is_giran_4f_dng(current_dng):
             is_bondon = True
     except Exception:
         pass
@@ -4312,7 +4324,7 @@ def calculate_local_astar_path_for_loot(map_gray, start, goal, pc_graph=None, ma
         current_dng = current_settings.get(TARGET_PC_KEY, {}).get("dungeon_name", "")
         if TARGET_PC_KEY in ai_states and ai_states[TARGET_PC_KEY].get("override_dungeon_name"):
             current_dng = ai_states[TARGET_PC_KEY]["override_dungeon_name"]
-        if "본던" in current_dng or "gludio" in current_dng.lower():
+        if "본던" in current_dng or "gludio" in current_dng.lower() or is_giran_4f_dng(current_dng):
             is_bondon = True
     except Exception:
         pass
@@ -4481,8 +4493,8 @@ def calculate_graph_astar_path(graph, start_pos, goal_node_id, map_gray, blocked
 
             dng_name_astar = graph.get("dungeon_name", "") if graph else ""
             
-            # 💡 [핵심 수정] 본던(gludio)/사던(silver) 사냥 시에도 수던처럼 북쪽(길 위쪽) 벽 타기 가중치를 무효화합니다.
-            is_sudeon_astar = "수던" in dng_name_astar or "heine" in dng_name_astar.lower() or "본던" in dng_name_astar or "gludio" in dng_name_astar.lower() or "사던" in dng_name_astar or "silver" in dng_name_astar.lower()
+            # 💡 [핵심 수정] 본던(gludio)/사던(silver)/기란 4층 사냥 시에도 수던처럼 북쪽(길 위쪽) 벽 타기 가중치를 무효화합니다.
+            is_sudeon_astar = "수던" in dng_name_astar or "heine" in dng_name_astar.lower() or "본던" in dng_name_astar or "gludio" in dng_name_astar.lower() or "사던" in dng_name_astar or "silver" in dng_name_astar.lower() or is_giran_4f_dng(dng_name_astar)
 
             if is_sudeon_astar:
                 wall_penalty = 1.0
@@ -4935,8 +4947,11 @@ HOTKEY_IMGS_MAP = {
 SKIP_ENT_DUNGEONS = ["개미굴"]
 
 def should_check_ent_slot(key, dungeon_name=None):
-    """창고 엔줄 인출 설정(pick_ent)과 SKIP_ENT_DUNGEONS 기준으로 F10(엔줄) 단축키 점검 여부를 반환합니다."""
+    """독 해제 방식(poison_type), 창고 엔줄 인출 설정(pick_ent), SKIP_ENT_DUNGEONS 기준으로 F10(엔줄) 단축키 점검 여부를 반환합니다."""
     cfg = current_settings.get(key, {})
+    if "큐어" in str(cfg.get("poison_type", "해독제")):
+        return False
+
     try:
         ent_qty = int(cfg.get("pick_ent", 0))
     except Exception:
@@ -5044,6 +5059,34 @@ def check_nopotion_detected(img_bgr, th=0.80):
             _, max_val, _, _ = cv2.minMaxLoc(res)
             if not (np.isnan(max_val) or np.isinf(max_val)) and max_val >= th:
                 return True
+    except Exception:
+        pass
+    return False
+
+def check_silence_debuff(img_bgr, th=0.80):
+    """우측 상단 버프 아이콘 영역(X: w-130~w, Y: 0~350)에서 qq/silence.png(가스트 침묵독) 감지 여부를 반환합니다."""
+    if img_bgr is None:
+        return False
+    try:
+        h_s, w_s = img_bgr.shape[:2]
+        if w_s < 130 or h_s < 60:
+            return False
+        buff_roi = img_bgr[0:min(h_s, 350), max(0, w_s - 130):w_s]
+        tmpl_data = _load_cached_ui_tmpl(["qq/silence.png", "silence.png"])
+        if tmpl_data is None:
+            return False
+        tmpl = tmpl_data["color"]
+        mask = tmpl_data["mask"]
+        if buff_roi.shape[0] < tmpl.shape[0] or buff_roi.shape[1] < tmpl.shape[1]:
+            return False
+        use_mask = (mask is not None and int(np.min(mask)) < 255)
+        if use_mask:
+            res = cv2.matchTemplate(buff_roi, tmpl, cv2.TM_CCORR_NORMED, mask=cv2.merge([mask] * 3))
+        else:
+            res = cv2.matchTemplate(buff_roi, tmpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, _ = cv2.minMaxLoc(res)
+        if not (np.isnan(max_val) or np.isinf(max_val)) and max_val >= th:
+            return True
     except Exception:
         pass
     return False
@@ -6770,6 +6813,31 @@ def pico_worker_thread(key):
             h_sleep(k_min, k_max)
             send_keyboard_key(p_serial, p_lock, kcode, 0)
 
+    def cure_silence_if_needed(spell_label="", ensure_f1=False, is_emergency=False):
+        """마법 시전 직전 우측 버프창에 qq/silence.png가 감지되면 GUI 독 설정과 무관하게 엔줄(F10)로 침묵 해제"""
+        st_s = ai_states.get(key)
+        scr_s = latest_frames.get(key)
+        if not st_s or scr_s is None:
+            return False
+        if not check_silence_debuff(scr_s):
+            st_s["is_silenced"] = False
+            st_s["silence_cure_fail_cnt"] = 0
+            return False
+        st_s["is_silenced"] = True
+        now_s = time.time()
+        cd_gap = 0.45 if is_emergency else 0.90
+        if now_s < st_s.get("silence_cure_cd", 0.0) or st_s.get("silence_cure_fail_cnt", 0) >= 3:
+            return False
+        st_s["silence_cure_cd"] = now_s + cd_gap
+        st_s["silence_cure_fail_cnt"] = st_s.get("silence_cure_fail_cnt", 0) + 1
+        dprint(key, f"🔇 [가스트 침묵 해제] 마법({spell_label}) 시전 직전 silence.png 감지! 엔줄(F10) 사용 후 시전합니다. ({st_s['silence_cure_fail_cnt']}/3)")
+        if ensure_f1:
+            k_tap(KEY_F1)
+            h_sleep(0.08, 0.12)
+        k_tap(KEY_ANTIDOTE)
+        h_sleep(0.16, 0.22)
+        return True
+
     while True:
         try:
             if key in ai_states and q.empty():
@@ -6889,14 +6957,17 @@ def pico_worker_thread(key):
             elif action == "TELEPORT":
                 k_tap(KEY_F1)
                 h_sleep(0.08, 0.12)
+                cure_silence_if_needed("TELEPORT", ensure_f1=False, is_emergency=True)
                 k_tap(KEY_F11)
                 h_sleep(0.12, 0.18)
 
             elif action == "TELEPORT_SPAM":
+                cure_silence_if_needed("TELEPORT_SPAM", ensure_f1=False, is_emergency=True)
                 k_tap(KEY_F11)
                 h_sleep(0.04, 0.08)
 
             elif action == "HEAL":
+                cure_silence_if_needed("HEAL", ensure_f1=False, is_emergency=True)
                 k_tap(KEY_HEAL)
                 h_sleep(0.09, 0.15)
                 k_tap(KEY_HEAL)
@@ -6926,6 +6997,7 @@ def pico_worker_thread(key):
                 h_sleep(0.015, 0.025)
 
             elif action == "BODY_TO_MIND":
+                cure_silence_if_needed("BODY_TO_MIND", ensure_f1=False, is_emergency=False)
                 if key in ai_states: ai_states[key]["last_body_time"] = time.time()
                 k_tap(KEY_F7)
 
@@ -8791,9 +8863,9 @@ def ai_commander_worker(target_pc):
         json_name = str(json_name).strip()
         if gui_name == json_name: return True
 
-        # 💡 본던/사던은 각 존(예: gludio4-1.json, silver4-1.json)마다 전용 그래프 파일을 쓰므로,
+        # 💡 본던/사던/기란 4층은 전용 그래프 파일을 쓰므로,
         # 파일 내에 찍힌 모든 숫자 노드(json_name이 존재하는 노드)를 100% 내 존으로 인정합니다!
-        if "본던" in gui_name or "gludio" in gui_name.lower() or "사던" in gui_name or "silver" in gui_name.lower():
+        if "본던" in gui_name or "gludio" in gui_name.lower() or "사던" in gui_name or "silver" in gui_name.lower() or is_giran_4f_dng(gui_name):
             return True
         
         import re
@@ -12077,6 +12149,8 @@ def ai_commander_worker(target_pc):
                 move_sens = 500
             elif "사던" in active_dungeon or "silver" in active_dungeon.lower() or "사던" in settings.get("dungeon_name", ""):
                 move_sens = min(move_sens, 700)
+            elif is_giran_4f_dng(active_dungeon) or is_giran_4f_dng(settings.get("dungeon_name", "")):
+                move_sens = 2000
 
             curr_map_pos = state.get("dungeon_map_pos")
             prev_frame_map_pos = state.get("prev_frame_map_pos")
@@ -12151,10 +12225,6 @@ def ai_commander_worker(target_pc):
 
                 m_color = (0, 0, 255) if state["is_char_moving"] else (0, 255, 0)
                 m_text = "WALKING" if state["is_char_moving"] else "STOPPED"
-
-                move_sens = int(settings.get("move_sens", 2000))
-                if "개미" in settings.get("dungeon_name", ""):
-                    move_sens = 500
 
                 cv2.putText(debug_img, f"[{m_text}] DIFF: {scroll_diff_val} / {move_sens}", (w//2 - 110, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.6, m_color, 2)
 
@@ -13063,9 +13133,10 @@ def ai_commander_worker(target_pc):
 
                     is_bondon_only = "본던" in active_dungeon or "gludio" in active_dungeon.lower()
                     is_sadeon = "사던" in active_dungeon or "silver" in active_dungeon.lower()
-                    is_bondon = is_bondon_only or is_sadeon
+                    is_giran_4f = is_giran_4f_dng(active_dungeon)
+                    is_bondon = is_bondon_only or is_sadeon or is_giran_4f
 
-                    # 👇👇 [핵심 버그 수정] 본던/사던 억지 매칭 방지 및 이진화 맵 정밀 스캔
+                    # 👇👇 [핵심 버그 수정] 본던/사던/기란 4층 억지 매칭 방지 및 이진화 맵 정밀 스캔
                     if map_pos is not None and allow_full and is_bondon and not settings.get("use_party_hunt", False):
                         # 이미 이진화된 pc_map_gray 와 minimap_processed 로 점수 정밀 재검증
                         thresh_val = int(settings.get("oak_thresh", 127))
@@ -13080,7 +13151,7 @@ def ai_commander_worker(target_pc):
 
                     if need_floor_scan:
                         is_ant = "개미굴" in active_dungeon
-                        is_giran = "기란" in active_dungeon or "기던" in active_dungeon
+                        is_giran = ("기란" in active_dungeon or "기던" in active_dungeon) and not is_giran_4f
                         gui_tgt_check = settings.get("dungeon_name", "")
 
                         # 💡 본던은 6층 목표(5to6 경유)일 때만, 사던은 4층 목표(3to4 경유)일 때만 층간 스캔을 허용하고,
@@ -13266,7 +13337,7 @@ def ai_commander_worker(target_pc):
                                             closest_back_pos = (px, py)
 
                                 dng_name = settings.get("dungeon_name", "")
-                                is_sudeon_bondon = ("수던" in dng_name or "본던" in dng_name or "사던" in dng_name or "silver" in dng_name.lower())
+                                is_sudeon_bondon = ("수던" in dng_name or "본던" in dng_name or "사던" in dng_name or "silver" in dng_name.lower() or is_giran_4f_dng(dng_name))
 
                                 if is_sudeon_bondon:
                                     curr_fsm_portal = str(state.get("target_fsm", ""))
@@ -13883,6 +13954,10 @@ def ai_commander_worker(target_pc):
                 state["antidote_clear_cnt"] = 0
                 state["antidote_giveup_until_clear"] = False
                 state["antidote_giveup_clear_cnt"] = 0
+                state["is_silenced"] = False
+                state["silence_cure_cd"] = 0.0
+                state["silence_cure_fail_cnt"] = 0
+                state["buff_f1_sil_retry"] = 0
 
                 state["hp_danger_cd"] = curr_time + 1.5
                 state["abs_return_cd"] = curr_time + 1.5
@@ -14809,7 +14884,6 @@ def ai_commander_worker(target_pc):
                             is_poisoned = False
 
             state["is_poisoned"] = is_poisoned
-            state["is_panic"] = True if (hp <= 30.0 or (is_poisoned and hp <= 50.0)) else False
 
             is_pvp_mode = check_pvp_mode(img_bgr)
 
@@ -16123,6 +16197,10 @@ def ai_commander_worker(target_pc):
 
                                 send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
                                 time.sleep(g_val(0.2, 0.3))
+                                if check_silence_debuff(latest_frames.get(key)):
+                                    dprint(key, "🔇 [가스트 침묵 해제] 어머니의 나무(F3>F9) 시전 전 silence.png 감지! 엔줄(F10)로 침묵을 해제합니다.")
+                                    send_keyboard_key(p_serial, p_lock, KEY_ANTIDOTE, 1, is_manual=True); time.sleep(g_val(0.04, 0.07)); send_keyboard_key(p_serial, p_lock, KEY_ANTIDOTE, 0, is_manual=True)
+                                    time.sleep(g_val(0.18, 0.25))
                                 send_keyboard_key(p_serial, p_lock, 196, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 196, 0, is_manual=True)
                                 time.sleep(g_val(0.3, 0.5))
                                 send_keyboard_key(p_serial, p_lock, 202, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 202, 0, is_manual=True)
@@ -17852,9 +17930,9 @@ def ai_commander_worker(target_pc):
                                             return (max_l[0] + tw_w // 2, max_l[1] + th_h // 2)
                                         return None
 
-                                    # 35회 스크롤 다운 완료 후 완전 정지 상태에서 매칭 시작
-                                    dprint(key, f"🔽 [땜빵 개미굴 던전책] 35회 스크롤 다운 후 완전 정지 대기 및 '{ant_book_path}' 매칭을 시작합니다.")
-                                    for _ in range(35):
+                                    # 40회 스크롤 다운 완료 후 완전 정지 상태에서 매칭 시작
+                                    dprint(key, f"🔽 [땜빵 개미굴 던전책] 40회 스크롤 다운 후 완전 정지 대기 및 '{ant_book_path}' 매칭을 시작합니다.")
+                                    for _ in range(40):
                                         send_mouse_scroll(p_serial, p_lock, -1 * int(round(g_val(3, 6))))
                                         wait_with_heal(g_val(0.08, 0.12))
                                     wait_ant_book_scroll_stop(0.6, 0.8)
@@ -17866,9 +17944,9 @@ def ai_commander_worker(target_pc):
                                             break
                                         wait_with_heal(g_val(0.15, 0.25))
 
-                                    # 35회 스크롤에서 살짝 미달/초과했을 때만 정지 후 보정 스캔 (하향 ➔ 상향)
+                                    # 40회 스크롤에서 살짝 미달/초과했을 때만 정지 후 보정 스캔 (하향 ➔ 상향)
                                     if not book_pos:
-                                        dprint(key, f"🔎 [땜빵 개미굴 보정 탐색] 35회 정지 화면 미발견 ➔ 정지 후 하향/상향 보정 스캔 진행")
+                                        dprint(key, f"🔎 [땜빵 개미굴 보정 탐색] 40회 정지 화면 미발견 ➔ 정지 후 하향/상향 보정 스캔 진행")
                                         last_lg = None
                                         same_bot = 0
                                         for _ in range(6):
@@ -18325,6 +18403,444 @@ def ai_commander_worker(target_pc):
                                                 time.sleep(g_val(3.3, 3.7))
                                                 ai_states[key].update({"target_fsm": "TOWN_MAINT_REENTRY_WAIT", "reentry_wait_start": time.time()})
                                                 send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(0.05); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+
+                                elif ("기란" in dungeon_name or "기던" in dungeon_name) and ("4층" in dungeon_name or "4-" in dungeon_name):
+                                    ensure_minimap_open(check_time=1.5, pre_teleport=True)
+
+                                    book_opened = False
+                                    for bk_try in range(2):
+                                        scr_bk_pre = latest_frames.get(key)
+                                        bk_pre_gray = cv2.cvtColor(scr_bk_pre[130:355, 15:250], cv2.COLOR_BGR2GRAY) if (scr_bk_pre is not None and scr_bk_pre.shape[0] >= 355 and scr_bk_pre.shape[1] >= 250) else None
+                                        dprint(key, f"▶ [기란 4층 복귀] F3(2회) -> F8 (던전책) 눌러 '{dungeon_name}' 기억 장소를 엽니다. ({bk_try+1}/2)")
+                                        send_keyboard_key(p_serial, p_lock, 196, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 196, 0, is_manual=True)
+                                        wait_with_heal(g_val(0.14, 0.22))
+                                        send_keyboard_key(p_serial, p_lock, 196, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 196, 0, is_manual=True)
+                                        wait_with_heal(g_val(0.22, 0.32))
+                                        send_keyboard_key(p_serial, p_lock, 201, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 201, 0, is_manual=True)
+
+                                        bk_wait_end = time.time() + 2.0
+                                        while time.time() < bk_wait_end:
+                                            wait_with_heal(0.1)
+                                            scr_bk = latest_frames.get(key)
+                                            if scr_bk is None:
+                                                continue
+                                            ic_img = globals().get("img_close")
+                                            ic_mask = globals().get("img_close_mask")
+                                            if ic_img is not None and scr_bk.shape[1] >= 300 and scr_bk.shape[0] >= 50:
+                                                try:
+                                                    c_roi_bk = scr_bk[0:50, 215:300]
+                                                    if c_roi_bk.shape[0] >= ic_img.shape[0] and c_roi_bk.shape[1] >= ic_img.shape[1]:
+                                                        res_bk = cv2.matchTemplate(c_roi_bk, ic_img, cv2.TM_CCORR_NORMED, mask=cv2.merge([ic_mask]*3)) if ic_mask is not None else cv2.matchTemplate(c_roi_bk, ic_img, cv2.TM_CCOEFF_NORMED)
+                                                        if cv2.minMaxLoc(res_bk)[1] >= 0.78:
+                                                            book_opened = True
+                                                            break
+                                                except Exception:
+                                                    pass
+                                            if bk_pre_gray is not None and scr_bk.shape[0] >= 355 and scr_bk.shape[1] >= 250:
+                                                bk_cur_gray = cv2.cvtColor(scr_bk[130:355, 15:250], cv2.COLOR_BGR2GRAY)
+                                                diff_bk = cv2.absdiff(bk_pre_gray, bk_cur_gray)
+                                                if cv2.countNonZero(cv2.threshold(diff_bk, 22, 255, cv2.THRESH_BINARY)[1]) >= 10000:
+                                                    book_opened = True
+                                                    break
+                                        if book_opened:
+                                            wait_with_heal(g_val(0.3, 0.5))
+                                            break
+
+                                    if not book_opened:
+                                        send_keyboard_key(p_serial, p_lock, 177, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 177, 0, is_manual=True)
+                                        wait_with_heal(g_val(0.10, 0.16))
+                                        send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                        report_alert_to_cc(key, "NO_BOOK", "던전기억책 없음", f"{dungeon_name} F3->F8 2회 시도 후 기억창 미출현 (일시정지)", force=True)
+                                        dprint(key, "🛑 [기란 4층 던전기억책 없음 확정] 기억창이 열리지 않아 헛스크롤 없이 일시정지합니다.")
+                                        ai_states[key].update({"reentry_retry_cnt": 0, "is_paused": True, "target_fsm": "IDLE"})
+                                        return
+
+                                    # 글자 가림 방지를 위해 목록 우측 빈 공간(X:175~200, Y:225~255)으로 커서 동기 주차
+                                    ai_states[key]["abort_macro"] = False
+                                    cur_x, cur_y = ai_states.get(key, {}).get("cursor_pos", [400, 300])
+                                    scr_book = latest_frames.get(key)
+                                    if scr_book is not None:
+                                        real_c = find_cursor_pos(scr_book, last_pos=(cur_x, cur_y), allow_full_scan=True)
+                                        if real_c:
+                                            cur_x, cur_y = real_c[0], real_c[1]
+                                            ai_states[key]["cursor_pos"] = [cur_x, cur_y]
+
+                                    park_x = int(round(g_val(175, 200)))
+                                    park_y = int(round(g_val(225, 255)))
+                                    dx_g4, dy_g4 = park_x - cur_x, park_y - cur_y
+                                    dist_g4 = math.hypot(dx_g4, dy_g4)
+                                    if dist_g4 > 5.0:
+                                        dur_g4 = apply_human_variance(0.12 + 0.04 * math.log2((dist_g4 / 20.0) + 1.0)) * 1.2
+                                        deltas_g4 = generate_human_deltas(dx_g4, dy_g4, duration=dur_g4, behavior="NORMAL", key=key)
+                                        if deltas_g4:
+                                            send_macro_buffer(p_serial, p_lock, deltas_g4, key)
+                                        ai_states[key]["cursor_pos"] = [park_x, park_y]
+                                    wait_with_heal(g_val(0.28, 0.42))
+
+                                    def wait_giran4_scroll_stop(base_min=0.6, base_max=0.8):
+                                        wait_with_heal(g_val(base_min, base_max))
+                                        prev_g = None
+                                        stable_cnt = 0
+                                        stop_deadline = time.time() + 1.5
+                                        while time.time() < stop_deadline:
+                                            scr_st = latest_frames.get(key)
+                                            if scr_st is not None and scr_st.shape[0] >= 355 and scr_st.shape[1] >= 240:
+                                                cur_g = cv2.cvtColor(scr_st[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                                                if prev_g is not None and prev_g.shape == cur_g.shape:
+                                                    diff_st = cv2.absdiff(prev_g, cur_g)
+                                                    if cv2.countNonZero(cv2.threshold(diff_st, 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                                        stable_cnt += 1
+                                                        if stable_cnt >= 2:
+                                                            break
+                                                    else:
+                                                        stable_cnt = 0
+                                                prev_g = cur_g
+                                            wait_with_heal(g_val(0.10, 0.14))
+
+                                    def find_giran4_floor_exact(img_path="qq/giran/giran4f.png"):
+                                        scr_now = latest_frames.get(key)
+                                        if scr_now is None or not os.path.exists(img_path):
+                                            return None
+                                        with open(img_path, "rb") as _f:
+                                            _arr = np.asarray(bytearray(_f.read()), dtype=np.uint8)
+                                        tmpl_bgra = cv2.imdecode(_arr, cv2.IMREAD_UNCHANGED)
+                                        if tmpl_bgra is None:
+                                            return None
+                                        tmpl_bgr = tmpl_bgra[:, :, :3] if len(tmpl_bgra.shape) == 3 else cv2.cvtColor(tmpl_bgra, cv2.COLOR_GRAY2BGR)
+                                        th_h, tw_w = tmpl_bgr.shape[:2]
+
+                                        h_scr, w_scr = scr_now.shape[:2]
+                                        search_area = scr_now[0:min(400, h_scr), 0:min(290, w_scr)]
+                                        if search_area.shape[0] < th_h or search_area.shape[1] < tw_w:
+                                            return None
+
+                                        res_full = cv2.matchTemplate(search_area, tmpl_bgr, cv2.TM_CCOEFF_NORMED)
+                                        res_full = np.nan_to_num(res_full, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                                        if tw_w >= 40:
+                                            tmpl_gray = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
+                                            col_max = np.max(tmpl_gray, axis=0)
+                                            bright_cols = np.where(col_max >= min(180.0, float(np.mean(tmpl_gray)) + 35.0))[0]
+                                            left_x = int(bright_cols[0]) if len(bright_cols) > 0 else 0
+                                            right_x = int(bright_cols[-1]) if len(bright_cols) > 0 else (tw_w - 1)
+                                            if right_x >= 24:
+                                                dx1, dx2 = max(0, right_x - 23), min(tw_w, right_x - 9)
+                                            else:
+                                                dx1, dx2 = max(0, tw_w - 24), max(1, tw_w - 11)
+
+                                            # 앞 2글자('기란') 전용 영역 추출 ('사막 던전 4층' 등 타 던전 4층 오탐 원천 차단)
+                                            px1 = max(0, left_x)
+                                            px2 = min(dx1, left_x + 26)
+                                            if (px2 - px1) < 12:
+                                                px1, px2 = 0, min(tw_w, 28)
+
+                                            prefix_tmpl = tmpl_gray[:, px1:px2]
+                                            digit_tmpl = tmpl_gray[:, dx1:dx2]
+                                            if digit_tmpl.size > 0 and float(np.std(digit_tmpl)) >= 5.0 and prefix_tmpl.size > 0 and float(np.std(prefix_tmpl)) >= 5.0:
+                                                temp_res = res_full.copy()
+                                                best_pos = None
+                                                best_total_score = -1.0
+                                                for _ in range(10):
+                                                    _, max_v, _, max_l = cv2.minMaxLoc(temp_res)
+                                                    if np.isnan(max_v) or np.isinf(max_v) or max_v < 0.85:
+                                                        break
+                                                    cx, cy = max_l[0], max_l[1]
+
+                                                    # 1) 앞글자('기란') 정밀 검증
+                                                    prx1 = max(0, cx + px1 - 1)
+                                                    pry1 = max(0, cy - 1)
+                                                    prx2 = min(search_area.shape[1], cx + px2 + 1)
+                                                    pry2 = min(search_area.shape[0], cy + th_h + 1)
+                                                    roi_p = cv2.cvtColor(search_area[pry1:pry2, prx1:prx2], cv2.COLOR_BGR2GRAY)
+                                                    p_score = -1.0
+                                                    if roi_p.shape[0] >= prefix_tmpl.shape[0] and roi_p.shape[1] >= prefix_tmpl.shape[1] and float(np.std(roi_p)) >= 5.0:
+                                                        res_p = cv2.matchTemplate(roi_p, prefix_tmpl, cv2.TM_CCOEFF_NORMED)
+                                                        res_p = np.nan_to_num(res_p, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                                                        p_score = float(cv2.minMaxLoc(res_p)[1])
+
+                                                    # 2) 뒷숫자('4') 정밀 검증
+                                                    rx1 = max(0, cx + dx1 - 1)
+                                                    ry1 = max(0, cy - 1)
+                                                    rx2 = min(search_area.shape[1], cx + dx2 + 1)
+                                                    ry2 = min(search_area.shape[0], cy + th_h + 1)
+                                                    roi_d = cv2.cvtColor(search_area[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2GRAY)
+                                                    d_score = -1.0
+                                                    if roi_d.shape[0] >= digit_tmpl.shape[0] and roi_d.shape[1] >= digit_tmpl.shape[1] and float(np.std(roi_d)) >= 5.0:
+                                                        res_d = cv2.matchTemplate(roi_d, digit_tmpl, cv2.TM_CCOEFF_NORMED)
+                                                        res_d = np.nan_to_num(res_d, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                                                        d_score = float(cv2.minMaxLoc(res_d)[1])
+
+                                                    if (not np.isnan(p_score) and not np.isinf(p_score) and p_score >= 0.88 and
+                                                            not np.isnan(d_score) and not np.isinf(d_score) and d_score >= 0.85):
+                                                        total_s = float(max_v) + p_score + d_score
+                                                        if total_s > best_total_score:
+                                                            best_total_score = total_s
+                                                            best_pos = (cx + tw_w // 2, cy + th_h // 2)
+                                                    cv2.circle(temp_res, max_l, 8, -1.0, -1)
+                                                return best_pos
+                                        _, max_v, _, max_l = cv2.minMaxLoc(res_full)
+                                        if not (np.isnan(max_v) or np.isinf(max_v)) and max_v >= 0.90:
+                                            return (max_l[0] + tw_w // 2, max_l[1] + th_h // 2)
+                                        return None
+
+                                    dprint(key, "🔽 [강제 스크롤] 기란 던전 4층(giran4f.png)을 찾기 위해 30회 휠을 내린 뒤 매칭합니다.")
+                                    for _ in range(30):
+                                        send_mouse_scroll(p_serial, p_lock, -1 * int(round(g_val(3, 6))))
+                                        wait_with_heal(g_val(0.08, 0.12))
+                                    wait_giran4_scroll_stop(0.6, 0.8)
+
+                                    found = False
+                                    pos_g4 = None
+                                    for _ in range(10):
+                                        pos_g4 = find_giran4_floor_exact("qq/giran/giran4f.png")
+                                        if pos_g4:
+                                            break
+                                        wait_with_heal(g_val(0.15, 0.25))
+
+                                    # 30회 스크롤이 살짝 모자라거나 지나친 경우를 대비한 정지 후 보정 스캔(하향 ➔ 상향)
+                                    if not pos_g4:
+                                        dprint(key, "🔎 [기란 4층 보정 탐색] 30회 정지 화면 미발견 ➔ 하향/상향 보정 스캔 진행")
+                                        last_lg = None
+                                        same_bot = 0
+                                        for _ in range(12):
+                                            send_mouse_scroll(p_serial, p_lock, -1 * int(round(g_val(3, 5))))
+                                            wait_giran4_scroll_stop(0.35, 0.45)
+                                            pos_g4 = find_giran4_floor_exact("qq/giran/giran4f.png")
+                                            if pos_g4:
+                                                break
+                                            scr_b = latest_frames.get(key)
+                                            if scr_b is not None and scr_b.shape[0] >= 355 and scr_b.shape[1] >= 240:
+                                                cur_lg = cv2.cvtColor(scr_b[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                                                if last_lg is not None and last_lg.shape == cur_lg.shape:
+                                                    if cv2.countNonZero(cv2.threshold(cv2.absdiff(last_lg, cur_lg), 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                                        same_bot += 1
+                                                        if same_bot >= 2:
+                                                            break
+                                                    else:
+                                                        same_bot = 0
+                                                last_lg = cur_lg
+
+                                    if not pos_g4:
+                                        last_lg = None
+                                        same_top = 0
+                                        for _ in range(30):
+                                            send_mouse_scroll(p_serial, p_lock, int(round(g_val(3, 5))))
+                                            wait_giran4_scroll_stop(0.35, 0.45)
+                                            pos_g4 = find_giran4_floor_exact("qq/giran/giran4f.png")
+                                            if pos_g4:
+                                                break
+                                            scr_t = latest_frames.get(key)
+                                            if scr_t is not None and scr_t.shape[0] >= 355 and scr_t.shape[1] >= 240:
+                                                cur_lg = cv2.cvtColor(scr_t[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                                                if last_lg is not None and last_lg.shape == cur_lg.shape:
+                                                    if cv2.countNonZero(cv2.threshold(cv2.absdiff(last_lg, cur_lg), 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                                        same_top += 1
+                                                        if same_top >= 2:
+                                                            break
+                                                    else:
+                                                        same_top = 0
+                                                last_lg = cur_lg
+
+                                    if pos_g4:
+                                        dprint(key, f"✅ 던전책(기란 4층) 'qq/giran/giran4f.png' 정밀 검증 완료({pos_g4[0]}, {pos_g4[1]})! 원클릭하여 텔레포트합니다.")
+                                        safe_x = pos_g4[0] + int(round(g_val(-2, 2)))
+                                        safe_y = pos_g4[1] + int(round(g_val(-2, 2)))
+                                        m_click_ack(safe_x, safe_y, jx=0, jy=0, double=False, pre_delay=g_val(0.37, 0.72))
+                                        found = True
+
+                                    if found:
+                                        wait_with_heal(g_val(1.5, 2.5))
+                                        dprint(key, "🛡️ [생존 셋팅] 텔레포트 완료. 즉시 F1 탭으로 복귀합니다.")
+                                        send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                        wait_with_heal(g_val(0.2, 0.4))
+
+                                        door_found_and_moving = False
+                                        global_start_t = time.time()
+                                        g4_assets_chk = get_pc_assets(dungeon_name)
+                                        g4_gray_chk = g4_assets_chk.get("gray") if g4_assets_chk else None
+                                        g4_map_streak = 0
+                                        in_img_path = "qq/giran/giran_in.png"
+
+                                        dprint(key, f"▶ [기란 4층 진입 대기] {in_img_path} 텍스트 또는 4층 미니맵 매칭을 대기합니다. (최대 2분)")
+                                        while time.time() - global_start_t < 120.0:
+                                            wait_with_heal(0.1)
+
+                                            if ai_states.get(key, {}).get("dungeon_map_pos") is not None:
+                                                dprint(key, f"🚪 [진입 성공] {dungeon_name} 맵(좌표) 인식 완료!")
+                                                door_found_and_moving = True
+                                                break
+
+                                            scr = latest_frames.get(key)
+                                            if scr is None:
+                                                continue
+                                            h_sl, w_sl = scr.shape[:2]
+
+                                            if os.path.exists(in_img_path):
+                                                c_y1 = max(0, min(h_sl, 420))
+                                                c_y2 = max(0, min(h_sl, 485))
+                                                c_x1 = max(0, min(w_sl, globals().get("ANT_IN_X1", 0)))
+                                                c_x2 = max(0, min(w_sl, globals().get("ANT_IN_X2", 150)))
+                                                if c_x2 > c_x1 and c_y2 > c_y1:
+                                                    try:
+                                                        if "giran_in_img" not in loaded_models:
+                                                            bgra = cv2.imread(in_img_path, cv2.IMREAD_UNCHANGED)
+                                                            if bgra is not None and len(bgra.shape) == 3 and bgra.shape[2] == 4:
+                                                                loaded_models["giran_in_img"] = {"color": cv2.cvtColor(bgra[:, :, :3], cv2.COLOR_BGR2GRAY), "mask": bgra[:, :, 3]}
+                                                            else:
+                                                                loaded_models["giran_in_img"] = {"color": cv2.imread(in_img_path, cv2.IMREAD_GRAYSCALE), "mask": None}
+                                                        giran_in_tmpl = loaded_models.get("giran_in_img")
+                                                        if giran_in_tmpl and giran_in_tmpl["color"] is not None:
+                                                            roi_gray = cv2.cvtColor(scr[c_y1:c_y2, c_x1:c_x2], cv2.COLOR_BGR2GRAY)
+                                                            if roi_gray.shape[0] >= giran_in_tmpl["color"].shape[0] and roi_gray.shape[1] >= giran_in_tmpl["color"].shape[1]:
+                                                                if giran_in_tmpl["mask"] is not None:
+                                                                    res = cv2.matchTemplate(roi_gray, giran_in_tmpl["color"], cv2.TM_CCORR_NORMED, mask=giran_in_tmpl["mask"])
+                                                                else:
+                                                                    res = cv2.matchTemplate(roi_gray, giran_in_tmpl["color"], cv2.TM_CCOEFF_NORMED)
+                                                                if cv2.minMaxLoc(res)[1] >= 0.85:
+                                                                    dprint(key, f"🚪 [진입 성공] 기란 던전 진입 텍스트({in_img_path}) 발견!")
+                                                                    door_found_and_moving = True
+                                                                    break
+                                                    except Exception:
+                                                        pass
+
+                                            if g4_gray_chk is not None and h_sl >= 125 and w_sl >= 140:
+                                                try:
+                                                    mm_g4 = cv2.cvtColor(scr[0:125, 0:140], cv2.COLOR_BGR2GRAY)
+                                                    cv2.circle(mm_g4, (71, 63), 10, 255, -1)
+                                                    th_v4 = int(current_settings.get(key, {}).get("oak_thresh", 127))
+                                                    _, mm_bin4 = cv2.threshold(mm_g4, th_v4, 255, cv2.THRESH_BINARY)
+                                                    _, ref4_bin = cv2.threshold(g4_gray_chk, th_v4, 255, cv2.THRESH_BINARY)
+                                                    if cv2.countNonZero(mm_bin4) >= 600 and ref4_bin.shape[0] >= 125 and ref4_bin.shape[1] >= 140:
+                                                        res_m4 = cv2.matchTemplate(ref4_bin, mm_bin4, cv2.TM_CCOEFF_NORMED)
+                                                        _, max_v_m4, _, _ = cv2.minMaxLoc(res_m4)
+                                                        if not (np.isnan(max_v_m4) or np.isinf(max_v_m4)) and max_v_m4 >= 0.50:
+                                                            g4_map_streak += 1
+                                                            if g4_map_streak >= 2:
+                                                                dprint(key, f"🚪 [진입 성공] 기란 4층 이진화 미니맵 2연속 매칭({max_v_m4*100:.1f}%) 확인!")
+                                                                door_found_and_moving = True
+                                                                break
+                                                        else:
+                                                            g4_map_streak = 0
+                                                    else:
+                                                        g4_map_streak = 0
+                                                except Exception:
+                                                    g4_map_streak = 0
+
+                                        if key in ai_states: ai_states[key]["debug_door_pos"] = None
+
+                                        if door_found_and_moving:
+                                            dprint(key, f"🏃‍♂️ [{dungeon_name} 진입] 0.2초 대기 후 캐릭터 발밑(6시) 돌격! 막히면 3시->7시->5시 순으로 뚫어냅니다!")
+                                            ai_states[key]["target_fsm"] = "TOWN_MAINT_SUDUN_RUSH_LOCKED"
+                                            wait_with_heal(0.2)
+
+                                            for idx, (angle_deg, dir_lbl) in enumerate([(92.0, "6시"), (359.0, "3시"), (150.0, "7시"), (30.0, "5시")]):
+                                                scr_now = latest_frames.get(key)
+                                                h_s = scr_now.shape[0] if scr_now is not None else 600
+                                                cur_x, cur_y = ai_states.get(key, {}).get("cursor_pos", [400, 300])
+                                                if scr_now is not None:
+                                                    real_c = find_cursor_pos(scr_now, last_pos=(cur_x, cur_y), allow_full_scan=True)
+                                                    if real_c:
+                                                        cur_x, cur_y = real_c[0], real_c[1]
+                                                        ai_states[key]["cursor_pos"] = [cur_x, cur_y]
+
+                                                rad, dist = math.radians(angle_deg), random.randint(100, 150)
+                                                tx = int(max(10, min(740, 400 + math.cos(rad) * dist)))
+                                                ty = int(max(5, min(int(h_s * 0.68), 245 + math.sin(rad) * (dist * 0.85))))
+                                                if tx < 165 and ty < 150:
+                                                    tx, ty = (165, ty) if (165 - tx) < (150 - ty) else (tx, 150)
+
+                                                dx, dy = tx - cur_x, ty - cur_y
+                                                dur = apply_human_variance(0.12 + 0.04 * math.log2((math.hypot(dx, dy) / 20.0) + 1.0) if math.hypot(dx, dy) > 0 else 0.1)
+                                                deltas = generate_human_deltas(dx, dy, duration=dur, behavior="NORMAL", key=key)
+                                                with pico_queues[key].mutex: pico_queues[key].queue.clear()
+                                                if deltas:
+                                                    pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": deltas})
+                                                    wait_with_heal(dur + 0.05)
+                                                    if key in ai_states: ai_states[key]["cursor_pos"] = [tx, ty]
+
+                                                dprint(key, f"▶ [{dir_lbl} 돌격] {dist}px 투척 완료. 1.5초간 4~5회 스팸 시작!")
+                                                scr_before = latest_frames.get(key)
+                                                before_img = cv2.cvtColor(scr_before[200:400, 20:140], cv2.COLOR_BGR2GRAY) if scr_before is not None else None
+                                                click_cnt = random.randint(4, 5)
+                                                interval = 1.5 / click_cnt
+                                                moved_successfully = False
+
+                                                for c_i in range(click_cnt):
+                                                    fsm_now = str(ai_states.get(key, {}).get("target_fsm", ""))
+                                                    if fsm_now in ["EMERGENCY_TELEPORT_VERIFY", "SHUTDOWN_WAIT"] or fsm_now.startswith("TOWN_MAINT_NORMAL_RETURN"):
+                                                        dprint(key, "🚨 [돌격 취소] 비상 상황 감지! 기란 4층 진입 돌격을 즉시 중단합니다.")
+                                                        return
+                                                    try:
+                                                        ps, pl = picos.get(key), pico_locks.get(key)
+                                                        if ps and pl:
+                                                            send_mouse_click(ps, pl, 1, 1, is_manual=True); wait_with_heal(g_val(0.04, 0.08)); send_mouse_click(ps, pl, 1, 0, is_manual=True)
+                                                    except: pass
+                                                    if interval - 0.06 > 0: wait_with_heal(interval - 0.06)
+                                                    if c_i >= 1 and before_img is not None and not moved_successfully:
+                                                        scr_after = latest_frames.get(key)
+                                                        if scr_after is not None:
+                                                            diff = cv2.absdiff(before_img, cv2.cvtColor(scr_after[200:400, 20:140], cv2.COLOR_BGR2GRAY))
+                                                            if cv2.countNonZero(cv2.threshold(diff, 15, 255, cv2.THRESH_BINARY)[1]) > 500:
+                                                                moved_successfully = True
+
+                                                if moved_successfully:
+                                                    dprint(key, f"✅ [{dir_lbl}] 돌파 성공! 입구 길막을 뚫었습니다.")
+                                                    break
+                                                dprint(key, f"🚧 [{dir_lbl} 길막힘] 다음 우회로로 꺾습니다!" if idx < 3 else "🚨 [모든 탈출로 막힘] 강제로 사냥(IDLE)을 개시하여 AI에 맡깁니다.")
+
+                                            ai_states[key].update({
+                                                "town_done_logged": False, "dungeon_map_pos": None, "dungeon_last_map_pos": None,
+                                                "dungeon_global_path": [], "is_pulling": False, "is_attacking": False, "arrow_is_firing": False, "reentry_retry_cnt": 0
+                                            })
+                                            try:
+                                                send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); wait_with_heal(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                            except: pass
+                                            ai_states[key].update({"cooldown": time.time() + 1.0, "target_fsm": "IDLE"})
+                                        else:
+                                            retry_cnt = ai_states.get(key, {}).get("reentry_retry_cnt", 0) + 1
+                                            ai_states[key]["reentry_retry_cnt"] = retry_cnt
+                                            if retry_cnt > 3:
+                                                dprint(key, "❌ [재진입 3아웃] 3회 연속 기란 4층 진입 실패! 비상 귀환(F8) 후 마을 정비로 넘깁니다.")
+                                                send_keyboard_key(p_serial, p_lock, 201, 1, is_manual=True); time.sleep(0.05); send_keyboard_key(p_serial, p_lock, 201, 0, is_manual=True)
+                                                ai_states[key].update({"reentry_retry_cnt": 0, "target_fsm": "SHUTDOWN_WAIT", "shutdown_timer": time.time() + 2.0})
+                                            else:
+                                                dprint(key, f"⏳ [진입 타임아웃] 기란 4층 진입 확인 실패. 창고(F1>F9)로 대피하여 30초 대기 후 재도전합니다. ({retry_cnt}/3)")
+                                                for k_c, w_a, w_b in [(194, 0.2, 0.3), (202, 0.6, 0.8)]:
+                                                    send_keyboard_key(p_serial, p_lock, k_c, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, k_c, 0, is_manual=True)
+                                                    time.sleep(g_val(w_a, w_b))
+                                                wh_pos, start_w_t = None, time.time()
+                                                while time.time() - start_w_t < 3.0:
+                                                    wh_pos = find_img_universal("qq/menu_heine_wh.png", th=0.80, ui_only=True)
+                                                    if wh_pos: break
+                                                    time.sleep(0.05)
+                                                if wh_pos:
+                                                    dprint(key, "✅ [창고지기] 메뉴 발견! Y축 보정 후 정밀 클릭합니다.")
+                                                    time.sleep(g_val(0.15, 0.25))
+                                                    m_click_ack(wh_pos[0] + random.randint(-2, 2), (wh_pos[1] + 2) + random.randint(-2, 2), jx=0, jy=0, double=False, pre_delay=g_val(0.25, 0.4))
+                                                else:
+                                                    dprint(key, "⚠️ 창고 두루마리 클릭 실패! 귀환(F8) 사용.")
+                                                    send_keyboard_key(p_serial, p_lock, 201, 1, is_manual=True); time.sleep(0.05); send_keyboard_key(p_serial, p_lock, 201, 0, is_manual=True)
+                                                time.sleep(g_val(3.3, 3.7))
+                                                ai_states[key].update({"target_fsm": "TOWN_MAINT_REENTRY_WAIT", "reentry_wait_start": time.time()})
+                                                send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(0.05); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                    else:
+                                        dprint(key, "❌ 던전책에서 '기란 4층'(qq/giran/giran4f.png)을 찾지 못했습니다.")
+                                        send_keyboard_key(p_serial, p_lock, 177, 1, is_manual=True); time.sleep(0.05); send_keyboard_key(p_serial, p_lock, 177, 0, is_manual=True)
+                                        send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                        if not book_opened:
+                                            report_alert_to_cc(key, "NO_BOOK", "던전기억책 없음", f"{dungeon_name} F3->F8 2회 시도 후 기억창/목록 미출현 (일시정지)")
+                                            dprint(key, "🛑 [던전기억책 없음 확정] 마을에서 일시정지합니다. (책 보충 후 재가동 필요)")
+                                            ai_states[key].update({"reentry_retry_cnt": 0, "is_paused": True, "target_fsm": "IDLE"})
+                                            return
+                                        else:
+                                            retry_cnt = ai_states.get(key, {}).get("reentry_retry_cnt", 0) + 1
+                                            ai_states[key]["reentry_retry_cnt"] = retry_cnt
+                                            if retry_cnt > 3:
+                                                report_alert_to_cc(key, "NO_BOOK", "던전기억책 목록 미발견", f"{dungeon_name} 던전책에서 giran4f.png 3회 연속 미발견 (일시정지)", force=True)
+                                                dprint(key, "🛑 [기란 4층 던전책 목록 3회 미발견] 무한 정비 방지를 위해 일시정지합니다.")
+                                                ai_states[key].update({"reentry_retry_cnt": 0, "is_paused": True, "target_fsm": "IDLE"})
+                                                return
+                                            else:
+                                                ai_states[key].update({"target_fsm": "TOWN_MAINT_REENTRY_WAIT", "reentry_wait_start": builtin_time.time()})
 
                                 elif "기란" in dungeon_name or "기던" in dungeon_name:
                                     target_img_path = "qq/giran/giran.png"
@@ -20656,9 +21172,24 @@ def ai_commander_worker(target_pc):
                             can_use_body = not need_heal
 
                             if can_use_body:
-                                if not state.get("body_held", False):
-                                    if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 1)
-                                    state["body_held"] = True
+                                if check_silence_debuff(img_bgr):
+                                    state["is_silenced"] = True
+                                    if state.get("body_held", False):
+                                        if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 0, is_manual=True)
+                                        state["body_held"] = False
+                                    if curr_time >= state.get("silence_cure_cd", 0.0) and state.get("silence_cure_fail_cnt", 0) < 3:
+                                        state["silence_cure_cd"] = curr_time + 0.90
+                                        state["silence_cure_fail_cnt"] = state.get("silence_cure_fail_cnt", 0) + 1
+                                        pico_queues[key].put({"action": "ANTIDOTE", "is_spell": False})
+                                        dprint(key, f"🔇 [가스트 침묵 해제] 마을 엠탐 바디(F7) 전 silence.png 감지! 엔줄(F10)로 해제합니다. ({state['silence_cure_fail_cnt']}/3)")
+                                        state["cooldown"] = curr_time + g_val(0.25, 0.35)
+                                        continue
+                                else:
+                                    state["is_silenced"] = False
+                                    state["silence_cure_fail_cnt"] = 0
+                                    if not state.get("body_held", False):
+                                        if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 1)
+                                        state["body_held"] = True
                             else:
                                 released_key = False
                                 if state.get("body_held", False):
@@ -20762,9 +21293,9 @@ def ai_commander_worker(target_pc):
                             if "사던" in dng_name_for_buff or "silver" in dng_name_for_buff.lower():
                                 buff_threshold = 3600.0
                                 threshold_str = "60분(사던)"
-                            elif "수던" in dng_name_for_buff or "heine" in dng_name_for_buff.lower() or "본던" in dng_name_for_buff or "gludio" in dng_name_for_buff.lower():
+                            elif "수던" in dng_name_for_buff or "heine" in dng_name_for_buff.lower() or "본던" in dng_name_for_buff or "gludio" in dng_name_for_buff.lower() or is_giran_4f_dng(dng_name_for_buff):
                                 buff_threshold = 1200.0
-                                threshold_str = "20분(수던/본던)"
+                                threshold_str = "20분(수던/본던/기던4층)"
                             else:
                                 buff_threshold = 6600.0
                                 threshold_str = "1시간 50분(일반)"
@@ -21883,7 +22414,7 @@ def ai_commander_worker(target_pc):
                 dng_name_debug_haste = settings.get("dungeon_name", "")
                 is_oak_event_dbg = "오땅" in dng_name_debug_haste or "event" in dng_name_debug_haste.lower()
                 is_sudeon_dbg = "수던" in dng_name_debug_haste or "heine" in dng_name_debug_haste.lower()
-                is_bondon_dbg = "본던" in dng_name_debug_haste or "gludio" in dng_name_debug_haste.lower() or "사던" in dng_name_debug_haste or "silver" in dng_name_debug_haste.lower()
+                is_bondon_dbg = "본던" in dng_name_debug_haste or "gludio" in dng_name_debug_haste.lower() or "사던" in dng_name_debug_haste or "silver" in dng_name_debug_haste.lower() or is_giran_4f_dng(dng_name_debug_haste)
 
                 if is_oak_event_dbg or is_sudeon_dbg or is_bondon_dbg:
                     CHAT_X1, CHAT_X2 = 125, 600
@@ -22112,6 +22643,7 @@ def ai_commander_worker(target_pc):
                 body_txt = " / BODY:ON" if state.get("body_to_mind_active") else ""
                 cv2.putText(debug_img, f"HP:{hp:.1f}% / MP:{mp:.1f}% / {role_var} / FSM:{fsm_txt} / LOOT:{state.get('loot_state')}{body_txt}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2)
                 if is_poisoned: cv2.putText(debug_img, "POISONED!", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                if state.get("is_silenced", False): cv2.putText(debug_img, "SILENCED!", (145, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 255), 2)
 
                 if (settings.get("use_party_hunt", False) or settings.get("use_party_fixed", False)) and settings.get("party_group", "선택안함") != "선택안함":
                     my_group = settings.get("party_group", "선택안함")
@@ -22171,7 +22703,7 @@ def ai_commander_worker(target_pc):
                 gb_cnt = state.get("current_gb_count", 0)
                 m_sens = settings.get("motion_sensitivity", 35)
                 d_name_debug = settings.get("dungeon_name", "")
-                gb_limit_debug = int(settings.get("gangbang_count_dungeon", 4)) if ("본던" in d_name_debug or "본토" in d_name_debug or "개미" in d_name_debug or "사던" in d_name_debug or "silver" in d_name_debug.lower()) else int(settings.get("gangbang_count_normal", 3))
+                gb_limit_debug = int(settings.get("gangbang_count_dungeon", 4)) if ("본던" in d_name_debug or "본토" in d_name_debug or "개미" in d_name_debug or "사던" in d_name_debug or "silver" in d_name_debug.lower() or is_giran_4f_dng(d_name_debug)) else int(settings.get("gangbang_count_normal", 3))
 
                 if state.get("is_gangbang", False):
                     rem_gb_t = max(0.0, state.get("gb_active_until", 0.0) - curr_time)
@@ -24170,7 +24702,7 @@ def ai_commander_worker(target_pc):
                         is_chain_kill_on = settings.get("chain_kill", False)
                         
                         dng_name_aim1 = settings.get("dungeon_name", "")
-                        is_bondon_aim = "본던" in dng_name_aim1 or "gludio" in dng_name_aim1.lower() or "사던" in dng_name_aim1 or "silver" in dng_name_aim1.lower()
+                        is_bondon_aim = "본던" in dng_name_aim1 or "gludio" in dng_name_aim1.lower() or "사던" in dng_name_aim1 or "silver" in dng_name_aim1.lower() or is_giran_4f_dng(dng_name_aim1)
                         has_pk_target_on_kill = any(getattr(m, "is_m_elf", False) for m in mobs)
                         is_gb_kill_now = bool(settings.get("use_gb_detect", False) and (state.get("is_gangbang", False) or curr_time < state.get("gb_active_until", 0.0)))
 
@@ -24264,7 +24796,7 @@ def ai_commander_worker(target_pc):
 
                             state["aiming_start_time"] = curr_time
                             dng_name_aim2 = settings.get("dungeon_name", "")
-                            if "수던" in dng_name_aim2 or "heine" in dng_name_aim2.lower() or "본던" in dng_name_aim2 or "gludio" in dng_name_aim2.lower() or "사던" in dng_name_aim2 or "silver" in dng_name_aim2.lower():
+                            if "수던" in dng_name_aim2 or "heine" in dng_name_aim2.lower() or "본던" in dng_name_aim2 or "gludio" in dng_name_aim2.lower() or "사던" in dng_name_aim2 or "silver" in dng_name_aim2.lower() or is_giran_4f_dng(dng_name_aim2):
                                 state["aiming_limit"] = g_val(0.9, 1.3)
                             else:
                                 state["aiming_limit"] = g_val(1.5, 2.1)
@@ -24348,7 +24880,7 @@ def ai_commander_worker(target_pc):
                             is_party_f4_mode = (settings.get("use_party_hunt", False) or settings.get("use_party_fixed", False)) and not settings.get("is_puller", False)
                             
                             dng_name_f4 = settings.get("dungeon_name", "")
-                            is_bondon_f4 = "본던" in dng_name_f4 or "gludio" in dng_name_f4.lower() or "사던" in dng_name_f4 or "silver" in dng_name_f4.lower()
+                            is_bondon_f4 = "본던" in dng_name_f4 or "gludio" in dng_name_f4.lower() or "사던" in dng_name_f4 or "silver" in dng_name_f4.lower() or is_giran_4f_dng(dng_name_f4)
                             is_gb_f4 = bool(settings.get("use_gb_detect", False) and (state.get("is_gangbang", False) or curr_time < state.get("gb_active_until", 0.0)))
 
                             if is_party_f4_mode or is_bondon_f4 or is_gb_f4:
@@ -24484,7 +25016,7 @@ def ai_commander_worker(target_pc):
                             if combat_dur > 15.0 and not state.get("combat_took_damage", False):
                                 force_timeout = True
                                 
-                        elif "본던" in dng_combat_name or "gludio" in dng_combat_name.lower() or "사던" in dng_combat_name or "silver" in dng_combat_name.lower():
+                        elif "본던" in dng_combat_name or "gludio" in dng_combat_name.lower() or "사던" in dng_combat_name or "silver" in dng_combat_name.lower() or is_giran_4f_dng(dng_combat_name):
                             if state.get("current_is_normal", True):
                                 max_combat_time = 5.0
 
@@ -24759,6 +25291,7 @@ def ai_commander_worker(target_pc):
 
                         dng_yolo_check = settings.get("dungeon_name", "")
                         is_bondon_yolo = "본던" in dng_yolo_check or "gludio" in dng_yolo_check.lower() or "사던" in dng_yolo_check or "silver" in dng_yolo_check.lower()
+                        is_giran4_yolo = is_giran_4f_dng(dng_yolo_check)
                         allow_pk_lawful = state.get("is_lawful_max", True)
                         use_m_elf_pk = allow_pk_lawful and settings.get("use_m_elf_pk", False)
                         use_m_wiz_pk = allow_pk_lawful and settings.get("use_m_wiz_pk", False)
@@ -24794,7 +25327,7 @@ def ai_commander_worker(target_pc):
                                 (use_halloween_pk and cls_id == HALLOWEEN_CLASS_ID)
                             )
 
-                            if cls_id in [0, 5, 6] or (is_bondon_yolo and cls_id == AVOID_CLASS_ID) or is_pk_target_cls:
+                            if cls_id in [0, 5, 6] or ((is_bondon_yolo or is_giran4_yolo) and cls_id == AVOID_CLASS_ID) or is_pk_target_cls:
                                 mob_cx, mob_cy = (x1_box + x2_box) // 2, (y1_box + y2_box) // 2
                                 # 💡 [수정 2] YOLO 일반 몹 좌표 연산도 10픽셀 더 내림
                                 mob_foot_y = int(y1_box + (y2_box - y1_box) * 0.85) + 20
@@ -24806,10 +25339,10 @@ def ai_commander_worker(target_pc):
                                 m_obj = MobTarget(mob_cx, mob_cy, x1_box, y1_box, x2_box, y2_box)
                                 m_obj.is_current = is_current_target
 
-                                m_obj.is_g_mob = (cls_id == G_MOB_CLASS_ID)
+                                m_obj.is_g_mob = (cls_id == G_MOB_CLASS_ID) and (not is_giran4_yolo)
                                 m_obj.is_beast = (cls_id == BEAST_MOB_CLASS_ID)
                                 m_obj.is_normal = (cls_id == 0)
-                                m_obj.is_avoid = (cls_id == AVOID_CLASS_ID) # 💡 정식 avoid 속성 추가
+                                m_obj.is_avoid = (cls_id == AVOID_CLASS_ID) # 💡 정식 avoid(슬라임) 속성 추가
                                 m_obj.is_m_elf = is_pk_target_cls                     # 💡 적대 PK 공통 타겟 플래그
                                 m_obj.is_m_wiz = (cls_id == M_WIZ_CLASS_ID)           # 💡 디버그 구분용 남법사 속성
                                 m_obj.is_f_knight = (cls_id == F_KNIGHT_CLASS_ID)     # 💡 디버그 구분용 여기사 속성
@@ -24821,7 +25354,7 @@ def ai_commander_worker(target_pc):
                             elif cls_id in [1, 3, 4, HALLOWEEN_CLASS_ID] or (cls_id in [M_ELF_CLASS_ID, M_WIZ_CLASS_ID, M_KNIGHT_CLASS_ID, M_PRINCE_CLASS_ID] and not is_pk_target_cls):
                                 temp_users.append(MobTarget((x1_box + x2_box) // 2, (y1_box + y2_box) // 2, x1_box, y1_box, x2_box, y2_box))
 
-                            elif cls_id == AVOID_CLASS_ID and not is_bondon_yolo:
+                            elif cls_id == AVOID_CLASS_ID and not (is_bondon_yolo or is_giran4_yolo):
 
                                 dng_slime_ignore = settings.get("dungeon_name", "")
                                 if "오땅" in dng_slime_ignore or "event" in dng_slime_ignore:
@@ -24850,7 +25383,7 @@ def ai_commander_worker(target_pc):
                             is_close_combat = curr_time < state.get("close_combat_timer", 0)
 
                             dng_name_chk = settings.get("dungeon_name", "")
-                            is_sudeon_or_party = ("수던" in dng_name_chk or "heine" in dng_name_chk.lower() or "본던" in dng_name_chk or "gludio" in dng_name_chk.lower() or "사던" in dng_name_chk or "silver" in dng_name_chk.lower() or settings.get("use_party_hunt", False))
+                            is_sudeon_or_party = ("수던" in dng_name_chk or "heine" in dng_name_chk.lower() or "본던" in dng_name_chk or "gludio" in dng_name_chk.lower() or "사던" in dng_name_chk or "silver" in dng_name_chk.lower() or is_giran_4f_dng(dng_name_chk) or settings.get("use_party_hunt", False))
 
                             FIXED_ELLIPSE_RX = 340
                             FIXED_ELLIPSE_RY = 240
@@ -25092,7 +25625,7 @@ def ai_commander_worker(target_pc):
 
                 if curr_time < state.get("close_combat_timer", 0):
                     dng_name_chk = settings.get("dungeon_name", "")
-                    is_sudeon_or_party = ("수던" in dng_name_chk or "heine" in dng_name_chk.lower() or "본던" in dng_name_chk or "gludio" in dng_name_chk.lower() or "사던" in dng_name_chk or "silver" in dng_name_chk.lower() or settings.get("use_party_hunt", False))
+                    is_sudeon_or_party = ("수던" in dng_name_chk or "heine" in dng_name_chk.lower() or "본던" in dng_name_chk or "gludio" in dng_name_chk.lower() or "사던" in dng_name_chk or "silver" in dng_name_chk.lower() or is_giran_4f_dng(dng_name_chk) or settings.get("use_party_hunt", False))
 
                     if is_sudeon_or_party:
 
@@ -25521,7 +26054,7 @@ def ai_commander_worker(target_pc):
 
                             motion_thresh = settings.get("motion_sensitivity", 35)
                             d_name = settings.get("dungeon_name", "")
-                            is_2cell_dng = ("본던" in d_name or "본토" in d_name or "개미" in d_name or "사던" in d_name or "silver" in d_name.lower())
+                            is_2cell_dng = ("본던" in d_name or "본토" in d_name or "개미" in d_name or "사던" in d_name or "silver" in d_name.lower() or is_giran_4f_dng(d_name))
                             gb_limit = int(settings.get("gangbang_count_dungeon", 4)) if is_2cell_dng else int(settings.get("gangbang_count_normal", 3))
 
                             # 💡 현재 공격 중인 타겟 방향(OFF 박스)을 계산하여 다굴 마릿수에서 제외
@@ -26340,7 +26873,7 @@ def ai_commander_worker(target_pc):
                     state["target_fsm"] = "TARGET_AIMING"
                     state["aiming_start_time"] = curr_time
                     dng_name_aim3 = settings.get("dungeon_name", "")
-                    if "수던" in dng_name_aim3 or "heine" in dng_name_aim3.lower() or "본던" in dng_name_aim3 or "gludio" in dng_name_aim3.lower() or "사던" in dng_name_aim3 or "silver" in dng_name_aim3.lower():
+                    if "수던" in dng_name_aim3 or "heine" in dng_name_aim3.lower() or "본던" in dng_name_aim3 or "gludio" in dng_name_aim3.lower() or "사던" in dng_name_aim3 or "silver" in dng_name_aim3.lower() or is_giran_4f_dng(dng_name_aim3):
                         state["aiming_limit"] = g_val(0.9, 1.3)
                     else:
                         state["aiming_limit"] = g_val(1.5, 2.1)
@@ -26361,7 +26894,7 @@ def ai_commander_worker(target_pc):
                     state["target_fsm"] = "TARGET_AIMING"
                     state["aiming_start_time"] = curr_time
                     dng_name_aim4 = settings.get("dungeon_name", "")
-                    if "수던" in dng_name_aim4 or "heine" in dng_name_aim4.lower() or "본던" in dng_name_aim4 or "gludio" in dng_name_aim4.lower() or "사던" in dng_name_aim4 or "silver" in dng_name_aim4.lower():
+                    if "수던" in dng_name_aim4 or "heine" in dng_name_aim4.lower() or "본던" in dng_name_aim4 or "gludio" in dng_name_aim4.lower() or "사던" in dng_name_aim4 or "silver" in dng_name_aim4.lower() or is_giran_4f_dng(dng_name_aim4):
                         state["aiming_limit"] = g_val(0.9, 1.3)
                     else:
                         state["aiming_limit"] = g_val(1.5, 2.1)
@@ -26408,7 +26941,7 @@ def ai_commander_worker(target_pc):
                         state["target_fsm"] = "TARGET_AIMING"
                         state["aiming_start_time"] = curr_time
                         dng_name_aim4 = settings.get("dungeon_name", "")
-                        if "수던" in dng_name_aim4 or "heine" in dng_name_aim4.lower() or "본던" in dng_name_aim4 or "gludio" in dng_name_aim4.lower() or "사던" in dng_name_aim4 or "silver" in dng_name_aim4.lower():
+                        if "수던" in dng_name_aim4 or "heine" in dng_name_aim4.lower() or "본던" in dng_name_aim4 or "gludio" in dng_name_aim4.lower() or "사던" in dng_name_aim4 or "silver" in dng_name_aim4.lower() or is_giran_4f_dng(dng_name_aim4):
                             state["aiming_limit"] = g_val(0.9, 1.3)
                         else:
                             state["aiming_limit"] = g_val(1.5, 2.1)
@@ -26528,6 +27061,49 @@ def ai_commander_worker(target_pc):
                         else:
                             target_page = b_info["page"]
                             state["buff_is_0mp"] = b_info["name"] in ["extra_f10", "blue_pot"]
+
+                            if not state["buff_is_0mp"]:
+                                if check_silence_debuff(img_bgr):
+                                    state["is_silenced"] = True
+                                    if state.get("silence_cure_fail_cnt", 0) >= 3 or state.get("buff_f1_sil_retry", 0) >= 3:
+                                        state["buff_f1_sil_retry"] = 0
+                                        dprint(key, f"🔇 [침묵 해제 3회 실패 ➔ 버프 보류] '{b_info['name']}' 마법 버프를 10초 뒤로 미루고 F1 복귀합니다.")
+                                        is_pb_elem_sil = bool(b_info["name"] == "element" and (state.get("req_party_buff", False) or state.get("buff_return_fsm") == "PARTY_BUFF_L_DONE"))
+                                        if is_pb_elem_sil:
+                                            state["req_party_buff"] = False
+                                            state["party_buff_status"] = "IDLE"
+                                            state["missed_party_buff"] = True
+                                            state["pb_caster_retry_cd"] = curr_time + 10.0
+                                            state["is_active_standby"] = False
+                                            state["designated_base_node"] = None
+                                            state["buff_return_fsm"] = "PARTY_WAIT" if settings.get("use_party_fixed", False) else "IDLE"
+                                        elif b_info["name"] != "cure_fallback" and not is_test:
+                                            state[f"buff_{b_info['name']}_time"] = curr_time + 10.0
+                                            save_buff_times(ai_states)
+                                        state["target_fsm"] = "BUFFING_RETURN_F1"
+                                        state["cooldown"] = curr_time + 0.1
+                                        continue
+                                    elif not is_f1_active:
+                                        state["buff_f1_sil_retry"] = state.get("buff_f1_sil_retry", 0) + 1
+                                        dprint(key, f"🔄 [침묵 해제 전 F1 확인 ({state['buff_f1_sil_retry']}/3)] F2/F3 오타건(축순 등) 방지를 위해 F1 전환 후 엔줄을 사용합니다.")
+                                        pico_queues[key].put({"action": "HOLD_KEY", "keycode": KEY_F1, "duration": g_val(0.08, 0.14)})
+                                        state["cooldown"] = curr_time + g_val(0.32, 0.42)
+                                        continue
+                                    elif curr_time >= state.get("silence_cure_cd", 0.0):
+                                        state["buff_f1_sil_retry"] = 0
+                                        state["silence_cure_cd"] = curr_time + 0.90
+                                        state["silence_cure_fail_cnt"] = state.get("silence_cure_fail_cnt", 0) + 1
+                                        pico_queues[key].put({"action": "ANTIDOTE", "is_spell": False})
+                                        dprint(key, f"🔇 [가스트 침묵 해제] 버프({b_info['name']}) 시전 전 silence.png 감지! 엔줄(F10)로 해제 후 버프를 시전합니다. ({state['silence_cure_fail_cnt']}/3)")
+                                        state["cooldown"] = curr_time + g_val(0.28, 0.38)
+                                        continue
+                                    else:
+                                        state["cooldown"] = curr_time + 0.08
+                                        continue
+                                else:
+                                    state["is_silenced"] = False
+                                    state["silence_cure_fail_cnt"] = 0
+                                    state["buff_f1_sil_retry"] = 0
 
                             if target_page == 1:
                                 state["buff_page_snap"] = None
@@ -27424,7 +28000,7 @@ def ai_commander_worker(target_pc):
                         is_party_wait_loot = settings.get("use_party_hunt", False) and (state.get("target_fsm") in ["PARTY_WAIT", "PARTY_RETREAT_NAV", "PARTY_ACTIVE_STANDBY"] or state.get("is_mptam_mode", False))
                         is_parked_loot_mode = is_fixed_dealer_loot or is_party_wait_loot
 
-                        is_bondon_or_sadeon_loot = ("본던" in active_dungeon or "gludio" in active_dungeon.lower() or "사던" in active_dungeon or "silver" in active_dungeon.lower())
+                        is_bondon_or_sadeon_loot = ("본던" in active_dungeon or "gludio" in active_dungeon.lower() or "사던" in active_dungeon or "silver" in active_dungeon.lower() or is_giran_4f_dng(active_dungeon))
                         if is_parked_loot_mode and not state.get("helping_who") and not state.get("help_requester", False):
                             if is_bondon_or_sadeon_loot or state.get("is_mptam_mode", False):
                                 parked_dist_limit = mptam_loot_limit
@@ -27806,7 +28382,7 @@ def ai_commander_worker(target_pc):
                         state["target_fsm"] = "TARGET_AIMING"
                         state["aiming_start_time"] = curr_time
                         dng_name_aim5 = settings.get("dungeon_name", "")
-                        if "수던" in dng_name_aim5 or "heine" in dng_name_aim5.lower() or "본던" in dng_name_aim5 or "gludio" in dng_name_aim5.lower() or "사던" in dng_name_aim5 or "silver" in dng_name_aim5.lower():
+                        if "수던" in dng_name_aim5 or "heine" in dng_name_aim5.lower() or "본던" in dng_name_aim5 or "gludio" in dng_name_aim5.lower() or "사던" in dng_name_aim5 or "silver" in dng_name_aim5.lower() or is_giran_4f_dng(dng_name_aim5):
                             state["aiming_limit"] = g_val(0.9, 1.3)
                         else:
                             state["aiming_limit"] = g_val(1.5, 2.1)
@@ -28041,7 +28617,7 @@ def ai_commander_worker(target_pc):
 
                                         if is_close_combat:
                                             dng_name_chk = settings.get("dungeon_name", "")
-                                            is_sudeon_or_party = ("수던" in dng_name_chk or "heine" in dng_name_chk.lower() or "본던" in dng_name_chk or "gludio" in dng_name_chk.lower() or "사던" in dng_name_chk or "silver" in dng_name_chk.lower() or settings.get("use_party_hunt", False))
+                                            is_sudeon_or_party = ("수던" in dng_name_chk or "heine" in dng_name_chk.lower() or "본던" in dng_name_chk or "gludio" in dng_name_chk.lower() or "사던" in dng_name_chk or "silver" in dng_name_chk.lower() or is_giran_4f_dng(dng_name_chk) or settings.get("use_party_hunt", False))
 
                                             yolo_limit = 150 if is_sudeon_or_party else 70
                                             if math.hypot(m.x - char_screen_cx, m.foot_y - char_screen_cy) > yolo_limit:
@@ -28870,7 +29446,8 @@ def ai_commander_worker(target_pc):
 
                 if not action_taken and state.get("is_hunt_active", False) and not state.get("is_paused", False):
                     dungeon_name_check = settings.get("dungeon_name", "")
-                    is_heine_or_bondon = ("수던" in dungeon_name_check or "heine" in dungeon_name_check.lower() or "본던" in dungeon_name_check or "gludio" in dungeon_name_check.lower() or "사던" in dungeon_name_check or "silver" in dungeon_name_check.lower())
+                    is_giran4_sw = is_giran_4f_dng(dungeon_name_check)
+                    is_heine_or_bondon = ("수던" in dungeon_name_check or "heine" in dungeon_name_check.lower() or "본던" in dungeon_name_check or "gludio" in dungeon_name_check.lower() or "사던" in dungeon_name_check or "silver" in dungeon_name_check.lower() or is_giran4_sw)
                     if is_heine_or_bondon or settings.get("use_m_elf_pk", False) or settings.get("use_m_wiz_pk", False) or settings.get("use_f_knight_pk", False) or settings.get("use_m_knight_pk", False) or settings.get("use_m_prince_pk", False) or settings.get("use_halloween_pk", False):
 
                         fsm_curr = str(state.get("target_fsm", ""))
@@ -28884,7 +29461,7 @@ def ai_commander_worker(target_pc):
                             is_curr_avoid = state.get("current_is_avoid", False) and not state.get("is_motion_target", False)
 
                             if not is_curr_m_elf:
-                                is_bondon_g_chk = "본던" in dungeon_name_check or "gludio" in dungeon_name_check.lower() or "사던" in dungeon_name_check or "silver" in dungeon_name_check.lower()
+                                is_bondon_g_chk = "본던" in dungeon_name_check or "gludio" in dungeon_name_check.lower() or "사던" in dungeon_name_check or "silver" in dungeon_name_check.lower() or is_giran4_sw
                                 g_mob_limit = 150.0 if is_bondon_g_chk else 250.0
 
                                 best_switch_target = None
@@ -28897,15 +29474,15 @@ def ai_commander_worker(target_pc):
                                         best_switch_target = min(m_elf_nearby, key=lambda m: math.hypot(m.x - char_screen_cx, m.foot_y - char_screen_cy))
                                         switch_type = "MELF"
 
-                                # 💡 1순위: 본던 avoid 몹이 떴고, 내가 현재 avoid를 치고 있는게 아니라면 무조건 스위칭
+                                # 💡 1순위: 본던/사던/기란 4층 avoid(슬라임) 몹이 떴고, 현재 avoid를 치고 있는게 아니라면 무조건 스위칭
                                 if not best_switch_target and is_heine_or_bondon and not is_curr_avoid and is_bondon_g_chk:
                                     avoid_mobs_nearby = [m for m in mobs if getattr(m, 'is_avoid', False) and math.hypot(m.x - char_screen_cx, m.foot_y - char_screen_cy) <= g_mob_limit]
                                     if avoid_mobs_nearby:
                                         best_switch_target = min(avoid_mobs_nearby, key=lambda m: math.hypot(m.x - char_screen_cx, m.foot_y - char_screen_cy))
                                         switch_type = "AVOID"
 
-                                # 💡 2순위: avoid가 없고, 내가 현재 G몹을 치고 있는게 아니라면 기존처럼 G몹 스위칭
-                                if not best_switch_target and is_heine_or_bondon and not is_curr_avoid and not is_curr_g:
+                                # 💡 2순위: avoid가 없고, 현재 G몹을 치고 있는게 아니라면 G몹 스위칭 (기란 4층은 G몹 선공 제외)
+                                if not best_switch_target and is_heine_or_bondon and not is_giran4_sw and not is_curr_avoid and not is_curr_g:
                                     g_mobs_nearby = [m for m in mobs if getattr(m, 'is_g_mob', False) and math.hypot(m.x - char_screen_cx, m.foot_y - char_screen_cy) <= g_mob_limit]
                                     if g_mobs_nearby:
                                         best_switch_target = min(g_mobs_nearby, key=lambda m: math.hypot(m.x - char_screen_cx, m.foot_y - char_screen_cy))
@@ -30333,13 +30910,14 @@ def ai_commander_worker(target_pc):
                             base_score -= 2000000
 
                         dng_n = settings.get("dungeon_name", "")
-                        
-                        if "본던" in dng_n or "gludio" in dng_n.lower() or "사던" in dng_n or "silver" in dng_n.lower():
-                            # 💡 본던/사던 avoid 몹을 G몹보다 높은 최우선(1,000만점 가산점)으로 타겟팅
+                        is_giran4_score = is_giran_4f_dng(dng_n)
+
+                        if "본던" in dng_n or "gludio" in dng_n.lower() or "사던" in dng_n or "silver" in dng_n.lower() or is_giran4_score:
+                            # 💡 본던/사던/기란 4층 avoid(슬라임) 몹을 최우선(1,000만점 가산점)으로 타겟팅
                             if getattr(p, "is_avoid", False):
                                 base_score -= 10000000
 
-                        if "수던" in dng_n or "heine" in dng_n.lower() or "본던" in dng_n or "gludio" in dng_n.lower() or "사던" in dng_n or "silver" in dng_n.lower():
+                        if ("수던" in dng_n or "heine" in dng_n.lower() or "본던" in dng_n or "gludio" in dng_n.lower() or "사던" in dng_n or "silver" in dng_n.lower()) and not is_giran4_score:
                             if getattr(p, "is_g_mob", False):
                                 base_score -= 5000000
 
@@ -33662,7 +34240,7 @@ def ai_commander_worker(target_pc):
                                 g_mobs = [m for m in mobs if getattr(m, 'is_g_mob', False)]
                                 
                                 dng_name_hlp = settings.get("dungeon_name", "")
-                                is_bondon_hlp = "본던" in dng_name_hlp or "gludio" in dng_name_hlp.lower()
+                                is_bondon_hlp = "본던" in dng_name_hlp or "gludio" in dng_name_hlp.lower() or is_giran_4f_dng(dng_name_hlp)
 
                                 # 💡 [수정] 본던에서는 G몹이 몇 마리가 몰리든 헬프콜을 치지 않습니다.
                                 if len(g_mobs) >= 3 and not is_bondon_hlp:
@@ -34326,21 +34904,35 @@ def ai_commander_worker(target_pc):
 
                     if is_hold_body_mode:
                         if can_use_body:
-                            if not state.get("body_held", False):
-
-                                if not state.get("hw_busy", False) and pico_queues[key].empty():
-                                    if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], 200, 1)
-                                    state["body_held"] = True
-                                    state["last_body_time"] = curr_time
-                                    state["body_refresh_timer"] = curr_time
-                                    if not state.get("is_mptam_mode", False):
-                                        dprint(key, "🔋 [딜러 무한 바디] 주변에 몹/템이 없습니다! 바디(F7)를 꾹 누르고 대기합니다.")
+                            if check_silence_debuff(img_bgr):
+                                state["is_silenced"] = True
+                                if state.get("body_held", False):
+                                    if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], 200, 0, is_manual=True)
+                                    state["body_held"] = False
+                                if curr_time >= state.get("silence_cure_cd", 0.0) and state.get("silence_cure_fail_cnt", 0) < 3 and not state.get("hw_busy", False) and pico_queues[key].empty():
+                                    state["silence_cure_cd"] = curr_time + 0.90
+                                    state["silence_cure_fail_cnt"] = state.get("silence_cure_fail_cnt", 0) + 1
+                                    pico_queues[key].put({"action": "ANTIDOTE", "is_spell": False})
+                                    dprint(key, f"🔇 [가스트 침묵 해제] 홀드 바디(F7) 전 silence.png 감지! 엔줄(F10)로 해제합니다. ({state['silence_cure_fail_cnt']}/3)")
+                                    state["cooldown"] = max(state.get("cooldown", 0), curr_time + g_val(0.25, 0.35))
                             else:
+                                state["is_silenced"] = False
+                                state["silence_cure_fail_cnt"] = 0
+                                if not state.get("body_held", False):
 
-                                if curr_time - state.get("body_refresh_timer", 0) > 3.0:
                                     if not state.get("hw_busy", False) and pico_queues[key].empty():
                                         if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], 200, 1)
+                                        state["body_held"] = True
+                                        state["last_body_time"] = curr_time
                                         state["body_refresh_timer"] = curr_time
+                                        if not state.get("is_mptam_mode", False):
+                                            dprint(key, "🔋 [딜러 무한 바디] 주변에 몹/템이 없습니다! 바디(F7)를 꾹 누르고 대기합니다.")
+                                else:
+
+                                    if curr_time - state.get("body_refresh_timer", 0) > 3.0:
+                                        if not state.get("hw_busy", False) and pico_queues[key].empty():
+                                            if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], 200, 1)
+                                            state["body_refresh_timer"] = curr_time
                         else:
                             released_key = False
                             if state.get("body_held", False):
@@ -36477,7 +37069,7 @@ for i, pc in enumerate(MINI_PCS):
                 ("사던 4층",      [f"사던 4-{i}" for i in range(1, 16)]),
                 ("수던",          [f"수던{i}-{j}" for i in range(1, 17) for j in (1, 2)]),
                 ("개미굴",        [f"개미굴 {f}층" for f in range(1, 9)]),
-                ("기란 던전",     ["기란 1층", "기란 2층"]),
+                ("기란 던전",     ["기란 1층", "기란 2층", "기란 4층"]),
                 ("오크의 땅",     [f"오땅-{s}" for s in ["봄", "여름", "가을", "겨울"]]),
             ])
 
