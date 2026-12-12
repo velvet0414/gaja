@@ -5064,14 +5064,14 @@ def check_nopotion_detected(img_bgr, th=0.80):
     return False
 
 def check_silence_debuff(img_bgr, th=0.80):
-    """우측 상단 버프 아이콘 영역(X: w-130~w, Y: 0~350)에서 qq/silence.png(가스트 침묵독) 감지 여부를 반환합니다."""
+    """우측 상단 버프 아이콘 영역(X: w-130~w, Y: 0~550)에서 qq/silence.png(가스트 침묵독) 감지 여부를 반환합니다."""
     if img_bgr is None:
         return False
     try:
         h_s, w_s = img_bgr.shape[:2]
         if w_s < 130 or h_s < 60:
             return False
-        buff_roi = img_bgr[0:min(h_s, 350), max(0, w_s - 130):w_s]
+        buff_roi = img_bgr[0:min(h_s, 550), max(0, w_s - 130):w_s]
         tmpl_data = _load_cached_ui_tmpl(["qq/silence.png", "silence.png"])
         if tmpl_data is None:
             return False
@@ -22452,6 +22452,9 @@ def ai_commander_worker(target_pc):
                 elif is_sudeon_dbg or is_bondon_dbg:
 
                     cv2.putText(debug_img, "ICON SCAN PAUSED (< 2H)", (max(0, w-210), 360), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (100, 100, 100), 2)
+
+                cv2.rectangle(debug_img, (max(0, w-130), 0), (w, min(h, 550)), (255, 255, 0), 2)
+                cv2.putText(debug_img, "SILENCE_SCAN", (max(0, w-128), 542), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 0), 1)
 
                 door_pos_debug = state.get("debug_door_pos")
                 if door_pos_debug:
