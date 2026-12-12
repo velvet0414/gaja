@@ -13991,7 +13991,7 @@ def ai_commander_worker(target_pc):
                         else:
                             state["real_cursor_pos"] = None
 
-                            is_looting_or_inv = state.get("loot_state") != "IDLE" or target_fsm_sync.startswith("INV_CLEAN") or target_fsm_sync.startswith("TOWN_MAINT") or target_fsm_sync.startswith("HK_HEAL_") or target_fsm_sync.startswith("BUFFING") or target_fsm_sync.startswith("CHAT_RECOVER")
+                            is_looting_or_inv = state.get("loot_state") != "IDLE" or target_fsm_sync.startswith("INV_CLEAN") or target_fsm_sync.startswith("TOWN_MAINT") or target_fsm_sync.startswith("HK_HEAL_") or target_fsm_sync.startswith("BUFFING") or target_fsm_sync.startswith("CHAT_RECOVER") or target_fsm_sync.startswith("DEATH") or state.get("death_detect_start", 0) > 0
                             if not is_looting_or_inv:
                                 state["sync_fail_count"] = state.get("sync_fail_count", 0) + 1
                                 if state["sync_fail_count"] >= 3:
@@ -14020,7 +14020,7 @@ def ai_commander_worker(target_pc):
                 check_y = max(cur_y, fact_c[1]) if fact_c else cur_y
 
                 # 💡 CHAT_RECOVER(채팅창 복구) 중일 때는 커서가 Y:588(하단 화살표)까지 내려갈 수 있도록 예외 처리!
-                if (check_y > ui_limit or state.get("cursor_lost", False)) and not fsm_for_ui.startswith("CHAT_RECOVER") and not fsm_for_ui.startswith("INV_CLEAN") and not fsm_for_ui.startswith("TOWN_MAINT") and not fsm_for_ui.startswith("HK_HEAL_") and not fsm_for_ui.startswith("BUFFING") and not fsm_for_ui.startswith("F1_INIT") and fsm_for_ui not in ["EMERGENCY_TELEPORT_VERIFY", "SHUTDOWN_WAIT"]:
+                if (check_y > ui_limit or state.get("cursor_lost", False)) and not fsm_for_ui.startswith("CHAT_RECOVER") and not fsm_for_ui.startswith("INV_CLEAN") and not fsm_for_ui.startswith("TOWN_MAINT") and not fsm_for_ui.startswith("HK_HEAL_") and not fsm_for_ui.startswith("BUFFING") and not fsm_for_ui.startswith("F1_INIT") and not fsm_for_ui.startswith("DEATH") and state.get("death_detect_start", 0) == 0 and fsm_for_ui not in ["EMERGENCY_TELEPORT_VERIFY", "SHUTDOWN_WAIT"]:
 
                     if state.get("perc_ui", 0) == 0:
                         state["perc_ui"] = curr_time
@@ -14818,212 +14818,326 @@ def ai_commander_worker(target_pc):
                 fsm_death_chk = str(state.get("target_fsm", ""))
                 is_handling_death = fsm_death_chk.startswith("DEATH_RESTART_")
 
+                def _match_death_popup():
+                    if img_death is None or w < 240 or h < 220:
+                        return 0.0, None
+                    d_x1, d_y1 = max(0, w - 240), 0
+                    d_x2, d_y2 = w, min(h, 220)
+                    d_roi = img_bgr[d_y1:d_y2, d_x1:d_x2]
+                    if d_roi.shape[0] < img_death.shape[0] or d_roi.shape[1] < img_death.shape[1]:
+                        return 0.0, None
+                    try:
+                        # alpha가 전부 255인 불투명 RGBA 이미지면 TM_CCOEFF_NORMED가 오탐 방지에 훨씬 정확함
+                        use_d_mask = (img_death_mask is not None and int(np.min(img_death_mask)) < 255)
+                        if use_d_mask:
+                            res_d = cv2.matchTemplate(d_roi, img_death, cv2.TM_CCORR_NORMED, mask=cv2.merge([img_death_mask]*3))
+                        else:
+                            res_d = cv2.matchTemplate(d_roi, img_death, cv2.TM_CCOEFF_NORMED)
+                        _, mv_d, _, ml_d = cv2.minMaxLoc(res_d)
+                        if np.isnan(mv_d) or np.isinf(mv_d):
+                            return 0.0, None
+                        th_d, tw_d = img_death.shape[:2]
+                        return float(mv_d), (d_x1 + ml_d[0] + tw_d // 2, d_y1 + ml_d[1] + th_d // 2)
+                    except Exception:
+                        return 0.0, None
+
+                def _render_death_debug(status_txt):
+                    if DEBUG_MODE and debug_img is not None:
+                        cv2.rectangle(debug_img, (max(0, w - 240), 0), (w, min(h, 220)), (255, 0, 255), 2)
+                        cv2.putText(debug_img, f"[ DEATH : {status_txt} ]", (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                        d_btn = state.get("death_btn_pos")
+                        if d_btn:
+                            cv2.drawMarker(debug_img, (int(d_btn[0]), int(d_btn[1])), (0, 0, 255), cv2.MARKER_CROSS, 14, 2)
+                            cv2.putText(debug_img, "RESTART", (int(d_btn[0]) - 25, max(15, int(d_btn[1]) - 15)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2)
+                        cx_d, cy_d = state.get("cursor_pos", [400, 300])
+                        cv2.circle(debug_img, (int(cx_d), int(cy_d)), 10, (0, 255, 255), 1, cv2.LINE_AA)
+                        rc_d = state.get("real_cursor_pos")
+                        if rc_d:
+                            cv2.drawMarker(debug_img, (int(rc_d[0]), int(rc_d[1])), (0, 255, 0), cv2.MARKER_TILTED_CROSS, 15, 2, cv2.LINE_AA)
+                        try:
+                            if debug_queues[key].full(): debug_queues[key].get_nowait()
+                            debug_queues[key].put_nowait(debug_img)
+                        except Exception: pass
+                    elapsed_d = time.time() - curr_time
+                    time.sleep(max(0.005, GLOBAL_FRAME_DELAY - elapsed_d))
+
                 chk_interval = 0.1 if state.get("death_detect_start", 0) > 0 else 1.0
                 if not is_handling_death and curr_time > state.get("next_death_check", 0):
                     state["next_death_check"] = curr_time + chk_interval
 
-                    if img_death is not None and w >= 180 and h >= 180:
-                        death_roi_x1 = max(0, w - 180)
-                        death_roi_y1 = 0
-                        death_roi_x2 = w
-                        death_roi_y2 = min(h, 180)
-                        death_roi = img_bgr[death_roi_y1:death_roi_y2, death_roi_x1:death_roi_x2]
-                        try:
-                            if img_death_mask is not None:
-                                res_death = cv2.matchTemplate(death_roi, img_death, cv2.TM_CCORR_NORMED, mask=cv2.merge([img_death_mask]*3))
+                    max_val_death, death_center = _match_death_popup()
+                    state["last_death_val"] = max_val_death
+
+                    if max_val_death >= 0.83 and death_center is not None:
+
+                        if state.get("death_detect_start", 0) == 0:
+                            state["death_detect_start"] = curr_time
+                            dprint(key, f"⚠️ [사망 의심] 일치율 {max_val_death*100:.1f}%. 다른 모든 생존 로직을 강제 차단하고 0.5초 팩트 체크 돌입!")
+
+                            # clear_movements_only를 먼저 호출해 미실행 이동량을 cursor_pos에 환불한 뒤 큐를 완전 정리
+                            clear_movements_only(pico_queues[key])
+                            with pico_queues[key].mutex: pico_queues[key].queue.clear()
+                            pico_queues[key].put({"action": "FORCE_RELEASE"})
+                            if state.get("sweep_active", False):
+                                pico_queues[key].put({"action": "SWEEP_STOP"})
+                                state["sweep_active"] = False
+                            if state.get("body_held", False):
+                                if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 0)
+                                state["body_held"] = False
+                            state["is_pulling"] = False; state["is_attacking"] = False; state["arrow_is_firing"] = False; state["has_fired_arrow"] = False
+
+                        elif curr_time - state.get("death_detect_start", 0) >= 0.5:
+                            dprint(key, f"💀 [사망 절대 감지] 0.5초 연속 감지 확정! 모든 행동 강제 셧다운! 리스타트 정밀 클릭 모드 진입!")
+                            state["death_detect_start"] = 0
+
+                            if state.pop("chukssoon_entry_in_progress", False):
+                                fail_dng = state.pop("chukssoon_entry_dng", active_dungeon) or active_dungeon
+                                state["entry_fail_wait_60s"] = True
+                                state["entry_fail_wait_reason"] = f"{fail_dng} 진입 중 사망"
+                                report_alert_to_cc(
+                                    key, "ENTRY_FAIL", "사냥터 진입실패(사망)",
+                                    f"[{fail_dng}] 축순 사냥터 진입 중 사망 감지 ➔ 정비 완료 후 재진입 전 60초 대기",
+                                    force=True
+                                )
+                                dprint(key, f"🚨 [축순 사냥터 진입실패(사망)] {fail_dng} 진입 중 사망! 커맨드컴 보고 완료 ➔ 정비 후 출발 전 60초 대기를 예약합니다.")
+
+                            pc_num_str = current_pc_num if current_pc_num else "1"
+                            threading.Thread(target=play_tts_alert, args=(f"{pc_num_str}번 die",), daemon=True).start()
+
+                            clear_movements_only(pico_queues[key])
+                            with pico_queues[key].mutex: pico_queues[key].queue.clear()
+                            pico_queues[key].put({"action": "FORCE_RELEASE"})
+
+                            if state.get("sweep_active", False):
+                                pico_queues[key].put({"action": "SWEEP_STOP"})
+                                state["sweep_active"] = False
+                            if state.get("body_held", False):
+                                if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 0)
+                                state["body_held"] = False
+
+                            state["is_pulling"] = False; state["is_attacking"] = False; state["arrow_is_firing"] = False; state["has_fired_arrow"] = False; state["loot_state"] = "IDLE"
+                            state["cursor_lost"] = False
+                            state["sync_fail_count"] = 0
+
+                            # 💡 [인증 오인식 대비 FSM 백업] 커서 가림으로 DEATH가 먼저 떴을 때 원래 하던 정비(TOWN_MAINT_BUFF 등)를 보존!
+                            if state.get("town_thread_running", False) and not str(state.get("target_fsm", "")).startswith("TOWN_MAINT"):
+                                state["pre_death_fsm_backup"] = "TOWN_MAINT_BUFF"
                             else:
-                                res_death = cv2.matchTemplate(death_roi, img_death, cv2.TM_CCOEFF_NORMED)
+                                state["pre_death_fsm_backup"] = str(state.get("target_fsm", "IDLE"))
+                            state["town_thread_running"] = False
 
-                            _, max_val_death, _, max_loc_death = cv2.minMaxLoc(res_death)
-                            state["last_death_val"] = max_val_death
+                            state["death_btn_pos"] = death_center
+                            state["death_pull_cnt"] = 0
+                            state["death_corr_cnt"] = 0
+                            state["death_gone_streak"] = 0
 
-                            if max_val_death >= 0.83:
+                            # 💡 [인증 오인식 대비 백업] 만약 커서가 치워진 직후 인증창(certi.png)으로 판명되면 복구하기 위해 백업!
+                            state["pre_death_buff_backup"] = {
+                                "last_haste_time": state.get("last_haste_time", 0.0),
+                                "real_buff_time": state.get("real_buff_time", 0.0),
+                                "is_real_buff_received": state.get("is_real_buff_received", False),
+                                "used_gangchol": state.get("used_gangchol", False),
+                                "buff_shield_time": state.get("buff_shield_time", 0.0),
+                                "buff_holy_time": state.get("buff_holy_time", 0.0),
+                                "buff_enchant_time": state.get("buff_enchant_time", 0.0),
+                                "buff_blessed_time": state.get("buff_blessed_time", 0.0),
+                                "buff_dex_time": state.get("buff_dex_time", 0.0),
+                                "buff_decrease_time": state.get("buff_decrease_time", 0.0),
+                                "buff_windwalk_time": state.get("buff_windwalk_time", 0.0),
+                                "buff_extra_f10_time": state.get("buff_extra_f10_time", 0.0),
+                                "buff_light_time": state.get("buff_light_time", 0.0),
+                                "buff_blue_pot_time": state.get("buff_blue_pot_time", 0.0),
+                                "need_full_buff": state.get("need_full_buff", False),
+                                "buff_full_reason": state.get("buff_full_reason", "")
+                            }
 
-                                if state.get("death_detect_start", 0) == 0:
-                                    state["death_detect_start"] = curr_time
-                                    dprint(key, f"⚠️ [사망 의심] 일치율 {max_val_death*100:.1f}%. 다른 모든 생존 로직을 강제 차단하고 0.5초 팩트 체크 돌입!")
+                            state["need_full_buff"] = True
+                            state["buff_full_reason"] = "사망감지"
+                            state["last_haste_time"] = 0.0; state["used_gangchol"] = False; state["buff_shield_time"] = 0.0; state["buff_holy_time"] = 0.0; state["buff_enchant_time"] = 0.0; state["buff_blessed_time"] = 0.0
+                            state["buff_element_time"] = 0.0; state["buff_dex_time"] = 0.0; state["buff_decrease_time"] = 0.0; state["buff_windwalk_time"] = 0.0; state["buff_extra_f10_time"] = 0.0
+                            state["buff_light_time"] = 0.0; state["buff_blue_pot_time"] = 0.0
+                            save_buff_times(ai_states)
 
-                                    state["abort_macro"] = True
-                                    with pico_queues[key].mutex: pico_queues[key].queue.clear()
-                                    clear_movements_only(pico_queues[key])
-                                    pico_queues[key].put({"action": "FORCE_RELEASE"})
+                            state["target_fsm"] = "DEATH_RESTART_CLICK"
+                            state["cooldown"] = curr_time + g_val(0.35, 0.50)
+                            _render_death_debug("DEATH_RESTART_CLICK")
+                            continue
+                    else:
 
-                                elif curr_time - state.get("death_detect_start", 0) >= 0.5:
-                                    dprint(key, f"💀 [사망 절대 감지] 0.5초 연속 감지 확정! 모든 행동 강제 셧다운! 리스타트 광클 모드 진입!")
-                                    state["death_detect_start"] = 0
-
-                                    if state.pop("chukssoon_entry_in_progress", False):
-                                        fail_dng = state.pop("chukssoon_entry_dng", active_dungeon) or active_dungeon
-                                        state["entry_fail_wait_60s"] = True
-                                        state["entry_fail_wait_reason"] = f"{fail_dng} 진입 중 사망"
-                                        report_alert_to_cc(
-                                            key, "ENTRY_FAIL", "사냥터 진입실패(사망)",
-                                            f"[{fail_dng}] 축순 사냥터 진입 중 사망 감지 ➔ 정비 완료 후 재진입 전 60초 대기",
-                                            force=True
-                                        )
-                                        dprint(key, f"🚨 [축순 사냥터 진입실패(사망)] {fail_dng} 진입 중 사망! 커맨드컴 보고 완료 ➔ 정비 후 출발 전 60초 대기를 예약합니다.")
-
-                                    pc_num_str = current_pc_num if current_pc_num else "1"
-                                    threading.Thread(target=play_tts_alert, args=(f"{pc_num_str}번 die",), daemon=True).start()
-
-                                    state["abort_macro"] = True
-                                    with pico_queues[key].mutex: pico_queues[key].queue.clear()
-                                    clear_movements_only(pico_queues[key])
-                                    pico_queues[key].put({"action": "FORCE_RELEASE"})
-
-                                    if state.get("sweep_active", False):
-                                        pico_queues[key].put({"action": "SWEEP_STOP"})
-                                        state["sweep_active"] = False
-                                    if state.get("body_held", False):
-                                        if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 0)
-                                        state["body_held"] = False
-
-                                    state["is_pulling"] = False; state["is_attacking"] = False; state["arrow_is_firing"] = False; state["has_fired_arrow"] = False; state["loot_state"] = "IDLE"
-                                    
-                                    # 💡 [인증 오인식 대비 FSM 백업] 커서 가림으로 DEATH가 먼저 떴을 때 원래 하던 정비(TOWN_MAINT_BUFF 등)를 보존!
-                                    if state.get("town_thread_running", False) and not str(state.get("target_fsm", "")).startswith("TOWN_MAINT"):
-                                        state["pre_death_fsm_backup"] = "TOWN_MAINT_BUFF"
-                                    else:
-                                        state["pre_death_fsm_backup"] = str(state.get("target_fsm", "IDLE"))
-                                    state["town_thread_running"] = False
-
-                                    tmpl_h, tmpl_w = img_death.shape[:2]
-                                    click_x = death_roi_x1 + max_loc_death[0] + tmpl_w // 2
-                                    click_y = death_roi_y1 + max_loc_death[1] + tmpl_h // 2
-                                    state["death_btn_pos"] = (click_x, click_y)
-
-                                    # 💡 [인증 오인식 대비 백업] 만약 커서가 치워진 직후 인증창(certi.png)으로 판명되면 복구하기 위해 백업!
-                                    state["pre_death_buff_backup"] = {
-                                        "last_haste_time": state.get("last_haste_time", 0.0),
-                                        "real_buff_time": state.get("real_buff_time", 0.0),
-                                        "is_real_buff_received": state.get("is_real_buff_received", False),
-                                        "used_gangchol": state.get("used_gangchol", False),
-                                        "buff_shield_time": state.get("buff_shield_time", 0.0),
-                                        "buff_holy_time": state.get("buff_holy_time", 0.0),
-                                        "buff_enchant_time": state.get("buff_enchant_time", 0.0),
-                                        "buff_blessed_time": state.get("buff_blessed_time", 0.0),
-                                        "buff_dex_time": state.get("buff_dex_time", 0.0),
-                                        "buff_decrease_time": state.get("buff_decrease_time", 0.0),
-                                        "buff_windwalk_time": state.get("buff_windwalk_time", 0.0),
-                                        "buff_extra_f10_time": state.get("buff_extra_f10_time", 0.0),
-                                        "buff_light_time": state.get("buff_light_time", 0.0),
-                                        "buff_blue_pot_time": state.get("buff_blue_pot_time", 0.0),
-                                        "need_full_buff": state.get("need_full_buff", False),
-                                        "buff_full_reason": state.get("buff_full_reason", "")
-                                    }
-
-                                    state["need_full_buff"] = True
-                                    state["buff_full_reason"] = "사망감지"
-                                    state["last_haste_time"] = 0.0; state["used_gangchol"] = False; state["buff_shield_time"] = 0.0; state["buff_holy_time"] = 0.0; state["buff_enchant_time"] = 0.0; state["buff_blessed_time"] = 0.0
-                                    state["buff_element_time"] = 0.0; state["buff_dex_time"] = 0.0; state["buff_decrease_time"] = 0.0; state["buff_windwalk_time"] = 0.0; state["buff_extra_f10_time"] = 0.0
-                                    state["buff_light_time"] = 0.0; state["buff_blue_pot_time"] = 0.0
-                                    save_buff_times(ai_states)
-
-                                    state["target_fsm"] = "DEATH_RESTART_CLICK"
-                                    state["cooldown"] = curr_time + 0.5
-                                    continue
-                            else:
-
-                                if state.get("death_detect_start", 0) > 0:
-                                    dprint(key, "💨 [사망 오인식 해제] 화면이 정상(83% 미만)으로 돌아왔습니다. 오인식으로 간주하고 타이머를 포맷합니다.")
-                                    state["death_detect_start"] = 0
-                        except Exception: pass
+                        if state.get("death_detect_start", 0) > 0:
+                            dprint(key, "💨 [사망 오인식 해제] 화면이 정상(83% 미만)으로 돌아왔습니다. 오인식으로 간주하고 타이머를 포맷합니다.")
+                            state["death_detect_start"] = 0
 
                 if is_handling_death:
+                    is_hw_busy_death = state.get("hw_busy", False) or not pico_queues[key].empty()
+
                     if curr_time >= state.get("cooldown", 0):
 
                         if fsm_death_chk == "DEATH_RESTART_CLICK":
+                            if not is_hw_busy_death:
+                                mv_now, pos_now = _match_death_popup()
+                                if mv_now >= 0.83 and pos_now is not None:
+                                    state["death_btn_pos"] = pos_now
 
-                            btn_pos = state.get("death_btn_pos")
-                            tx, ty = btn_pos if btn_pos else (w // 2, h // 2)
-                            tx += int(max(-10, min(10, random.gauss(0, 3))))
-                            ty += int(max(-2, min(2, random.gauss(0, 1))))
+                                real_c = find_cursor_pos(img_bgr, last_pos=state.get("cursor_pos", [400, 300]), check_circle=True, allow_full_scan=True)
 
-                            cur_x, cur_y = state.get("cursor_pos", [400, 300])
+                                if real_c is None and state.get("death_pull_cnt", 0) < 3:
+                                    pull_idx = state.get("death_pull_cnt", 0)
+                                    pull_vecs = [
+                                        (0, int(round(g_val(-260, -220)))),
+                                        (int(round(g_val(-260, -220))), int(round(g_val(-160, -120)))),
+                                        (int(round(g_val(180, 220))), int(round(g_val(120, 160))))
+                                    ]
+                                    pdx, pdy = pull_vecs[pull_idx]
+                                    dur_p = apply_human_variance(0.14 + 0.04 * math.log2((math.hypot(pdx, pdy) / 20.0) + 1.0))
+                                    pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": generate_human_deltas(pdx, pdy, duration=dur_p, behavior="CERTI", key=key)})
+                                    state["death_pull_cnt"] = pull_idx + 1
+                                    state["pico_arrived"] = False
+                                    state["cooldown"] = curr_time + dur_p + g_val(0.25, 0.35)
+                                    dprint(key, f"🔄 [리스타트 커서 복구] 커서가 화면 끝단/하단에 가려 중앙 방향으로 견인합니다. ({pull_idx + 1}/3)")
+                                else:
+                                    if real_c is not None:
+                                        cur_x, cur_y = real_c[0], real_c[1]
+                                        state["cursor_pos"] = [cur_x, cur_y]
+                                        state["real_cursor_pos"] = [cur_x, cur_y]
+                                        state["death_pull_cnt"] = 0
+                                    else:
+                                        cur_x, cur_y = state.get("cursor_pos", [400, 300])
 
-                            pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": generate_human_deltas(tx - cur_x, ty - cur_y, duration=0.1, behavior="NORMAL", key=key)})
+                                    btn_pos = state.get("death_btn_pos")
+                                    bx, by = btn_pos if btn_pos else (692, 85)
+                                    tx = int(max(10, min(w - 10, bx + int(round(g_val(-6, 6))))))
+                                    ty = int(max(10, min(h - 10, by + int(round(g_val(-2, 2))))))
 
-                            pico_queues[key].put({"action": "WAIT", "delay_min": 0.2, "delay_max": 0.3})
+                                    dx, dy = tx - cur_x, ty - cur_y
+                                    dist = math.hypot(dx, dy)
+                                    dur = apply_human_variance(0.10 + 0.04 * math.log2((dist / 20.0) + 1.0)) if dist > 0 else 0.08
+                                    deltas = generate_human_deltas(dx, dy, duration=dur, behavior="CERTI", key=key)
+                                    if deltas:
+                                        pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": deltas})
+                                    pico_queues[key].put({"action": "SPECIAL_ACK"})
 
-                            pico_queues[key].put({"action": "SINGLE_ATTACK"})
+                                    state["special_ack_arrived"] = False
+                                    state["pico_arrived"] = False
+                                    state["cursor_pos"] = [tx, ty]
+                                    state["death_aim_pos"] = (tx, ty)
+                                    state["death_corr_cnt"] = 0
+                                    state["death_ack_timeout"] = curr_time + dur + 1.5
+                                    state["target_fsm"] = "DEATH_RESTART_AIM_VERIFY"
+                                    state["cooldown"] = curr_time + 0.05
+                                    dprint(key, f"🎯 [부활 정밀 조준] 실제커서({cur_x},{cur_y}) ➔ 리스타트({tx},{ty}) 오버슈트 0% 이동 시작!")
 
-                            pico_queues[key].put({"action": "WAIT", "delay_min": 0.15, "delay_max": 0.25})
+                        elif fsm_death_chk == "DEATH_RESTART_AIM_VERIFY":
+                            if not is_hw_busy_death and (state.pop("special_ack_arrived", False) or curr_time > state.get("death_ack_timeout", 0)):
+                                tx, ty = state.get("death_aim_pos", state.get("death_btn_pos", (692, 85)))
+                                real_c = find_cursor_pos(img_bgr, last_pos=(tx, ty), check_circle=True, allow_full_scan=True)
 
-                            char_screen_cx, char_screen_cy = 400, 245
-                            safe_tx = char_screen_cx + int(random.gauss(0, 40))
-                            safe_ty = char_screen_cy - int(random.gauss(150, 30))
-                            safe_tx = max(10, min(w - 10, safe_tx))
-                            safe_ty = max(10, min(h - 10, safe_ty))
+                                need_corr = False
+                                if real_c is not None:
+                                    state["cursor_pos"] = [real_c[0], real_c[1]]
+                                    state["real_cursor_pos"] = [real_c[0], real_c[1]]
+                                    err_dist = math.hypot(tx - real_c[0], ty - real_c[1])
+                                    if err_dist > 3.5 and state.get("death_corr_cnt", 0) < 3:
+                                        need_corr = True
+                                        corr_dx = tx - real_c[0]
+                                        corr_dy = ty - real_c[1]
+                                        dur_c = apply_human_variance(0.06 + 0.03 * math.log2((err_dist / 20.0) + 1.0))
+                                        deltas_c = generate_human_deltas(corr_dx, corr_dy, duration=dur_c, behavior="CERTI", key=key)
+                                        if deltas_c:
+                                            pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": deltas_c})
+                                        pico_queues[key].put({"action": "SPECIAL_ACK"})
+                                        state["special_ack_arrived"] = False
+                                        state["pico_arrived"] = False
+                                        state["cursor_pos"] = [tx, ty]
+                                        state["death_corr_cnt"] = state.get("death_corr_cnt", 0) + 1
+                                        state["death_ack_timeout"] = curr_time + dur_c + 1.2
+                                        state["cooldown"] = curr_time + 0.05
+                                        dprint(key, f"🎯 [리스타트 영점보정] 목표({tx},{ty}) vs 실제({real_c[0]},{real_c[1]}) 오차 {err_dist:.1f}px ➔ 재조준({state['death_corr_cnt']}/3)")
 
-                            pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": generate_human_deltas(safe_tx - tx, safe_ty - ty, duration=0.15, behavior="NORMAL", key=key)})
-                            state["cursor_pos"] = [safe_tx, safe_ty]
+                                if not need_corr:
+                                    click_x, click_y = (real_c[0], real_c[1]) if real_c is not None else (tx, ty)
+                                    pico_queues[key].put({"action": "CERTI_CLICK", "double": False})
+                                    pico_queues[key].put({"action": "WAIT", "delay_min": 0.15, "delay_max": 0.25})
 
-                            state["target_fsm"] = "DEATH_RESTART_VERIFY"
+                                    # 클릭 후 우측 리스창(X:560~800, Y:0~220)을 절대 가리지 않도록 좌측 중앙 안전지대로 이동
+                                    safe_tx = int(round(g_val(330, 450)))
+                                    safe_ty = int(round(g_val(170, 250)))
+                                    dx_s, dy_s = safe_tx - click_x, safe_ty - click_y
+                                    dur_s = apply_human_variance(0.10 + 0.04 * math.log2((math.hypot(dx_s, dy_s) / 20.0) + 1.0))
+                                    deltas_s = generate_human_deltas(dx_s, dy_s, duration=dur_s, behavior="CERTI", key=key)
+                                    if deltas_s:
+                                        pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": deltas_s})
+                                    pico_queues[key].put({"action": "SPECIAL_ACK"})
 
-                            state["cooldown"] = curr_time + 2.0
-                            dprint(key, f"💀 [부활 시도] 인간화 딜레이 적용! 리스타트 버튼({tx}, {ty}) 타격 후 마우스를 위로 치웁니다.")
+                                    state["special_ack_arrived"] = False
+                                    state["pico_arrived"] = False
+                                    state["cursor_pos"] = [safe_tx, safe_ty]
+                                    state["death_ack_timeout"] = curr_time + dur_s + 2.0
+                                    state["target_fsm"] = "DEATH_RESTART_PARK_WAIT"
+                                    state["cooldown"] = curr_time + 0.05
+                                    dprint(key, f"💀 [부활 클릭 발사] 리스타트 버튼({click_x},{click_y}) 정밀 클릭 완료! 안전지대({safe_tx},{safe_ty})로 커서를 치웁니다.")
+                            else:
+                                state["cooldown"] = curr_time + 0.03
+
+                        elif fsm_death_chk == "DEATH_RESTART_PARK_WAIT":
+                            if not is_hw_busy_death and (state.pop("special_ack_arrived", False) or curr_time > state.get("death_ack_timeout", 0)):
+                                real_c = find_cursor_pos(img_bgr, last_pos=state.get("cursor_pos", [390, 210]), check_circle=True, allow_full_scan=False)
+                                if real_c is not None:
+                                    state["cursor_pos"] = [real_c[0], real_c[1]]
+                                    state["real_cursor_pos"] = [real_c[0], real_c[1]]
+                                state["death_gone_streak"] = 0
+                                state["target_fsm"] = "DEATH_RESTART_VERIFY"
+                                state["cooldown"] = curr_time + g_val(0.95, 1.25)
+                            else:
+                                state["cooldown"] = curr_time + 0.03
 
                         elif fsm_death_chk == "DEATH_RESTART_VERIFY":
+                            if not is_hw_busy_death:
+                                mv_v, pos_v = _match_death_popup()
+                                state["last_death_val"] = mv_v
 
-                            is_still_dead = False
-                            match_loc = None
-                            if img_death is not None and w >= 180 and h >= 180:
-                                death_roi_x1 = max(0, w - 180)
-                                death_roi_y1 = 0
-                                death_roi_x2 = w
-                                death_roi_y2 = min(h, 180)
-                                death_roi = img_bgr[death_roi_y1:death_roi_y2, death_roi_x1:death_roi_x2]
-                                try:
-                                    if img_death_mask is not None: res_d = cv2.matchTemplate(death_roi, img_death, cv2.TM_CCORR_NORMED, mask=cv2.merge([img_death_mask]*3))
-                                    else: res_d = cv2.matchTemplate(death_roi, img_death, cv2.TM_CCOEFF_NORMED)
-                                    _, max_val, _, max_loc = cv2.minMaxLoc(res_d)
-                                    if max_val >= 0.83:
-                                        is_still_dead = True
-                                        match_loc = max_loc
-                                except Exception: pass
+                                if mv_v >= 0.83 and pos_v is not None:
+                                    state["death_gone_streak"] = 0
+                                    state["death_btn_pos"] = pos_v
+                                    dprint(key, f"💀 [부활 재시도] 사망창 유지 확인({mv_v*100:.1f}%)! 리스타트 버튼을 다시 정밀 타격합니다.")
+                                    state["target_fsm"] = "DEATH_RESTART_CLICK"
+                                    state["cooldown"] = curr_time + g_val(0.45, 0.75)
+                                else:
+                                    # 커서가 우측 리스창 영역(X>=w-240, Y<=220)을 가리고 있는 상태면 치운 뒤 재검사
+                                    rc_chk = find_cursor_pos(img_bgr, last_pos=state.get("cursor_pos", [390, 210]), check_circle=True, allow_full_scan=True)
+                                    if rc_chk is not None and rc_chk[0] >= (w - 240) and rc_chk[1] <= 220:
+                                        safe_tx = int(round(g_val(330, 450)))
+                                        safe_ty = int(round(g_val(170, 250)))
+                                        dur_ev = apply_human_variance(0.10 + 0.04 * math.log2((math.hypot(safe_tx - rc_chk[0], safe_ty - rc_chk[1]) / 20.0) + 1.0))
+                                        pico_queues[key].put({"action": "CUSTOM_MOVE", "deltas": generate_human_deltas(safe_tx - rc_chk[0], safe_ty - rc_chk[1], duration=dur_ev, behavior="CERTI", key=key)})
+                                        pico_queues[key].put({"action": "SPECIAL_ACK"})
+                                        state["special_ack_arrived"] = False
+                                        state["cursor_pos"] = [safe_tx, safe_ty]
+                                        state["death_ack_timeout"] = curr_time + dur_ev + 1.2
+                                        state["target_fsm"] = "DEATH_RESTART_PARK_WAIT"
+                                        state["cooldown"] = curr_time + 0.05
+                                        dprint(key, "👀 [리스창 가림 방지] 커서가 리스창 영역에 있어 중앙으로 치운 뒤 증발 여부를 재확인합니다.")
+                                    else:
+                                        gone_cnt = state.get("death_gone_streak", 0) + 1
+                                        state["death_gone_streak"] = gone_cnt
+                                        if gone_cnt >= 3:
+                                            dprint(key, "✅ [사망창 증발 확정] 3회 연속 미감지 확인! 마을 정비 모드로 안전하게 넘어갑니다.")
+                                            state["death_gone_streak"] = 0
+                                            state["target_fsm"] = "SHUTDOWN_WAIT"
+                                            state["shutdown_timer"] = curr_time + g_val(1.3, 1.7)
+                                            state["cooldown"] = curr_time + 0.1
+                                        else:
+                                            state["cooldown"] = curr_time + g_val(0.18, 0.25)
 
-                            if is_still_dead:
-
-                                if match_loc is not None:
-                                    tmpl_h, tmpl_w = img_death.shape[:2]
-                                    tx = death_roi_x1 + match_loc[0] + tmpl_w // 2
-                                    ty = death_roi_y1 + match_loc[1] + tmpl_h // 2
-                                    state["death_btn_pos"] = (tx, ty)
-
-                                dprint(key, "💀 [부활 실패] 사망창 유지 확인! 다시 리스타트 버튼을 타격합니다.")
-                                state["target_fsm"] = "DEATH_RESTART_CLICK"
-
-                                state["cooldown"] = curr_time + g_val(0.8, 1.5)
-                            else:
-
-                                dprint(key, "✅ [사망창 증발] 리스타트 창이 사라졌습니다! 마을 정비 모드로 안전하게 넘어갑니다.")
-                                state["target_fsm"] = "SHUTDOWN_WAIT"
-                                state["shutdown_timer"] = curr_time + 1.5
-                                state["cooldown"] = curr_time + 0.1
-
+                    _render_death_debug(fsm_death_chk)
                     continue
 
                 if state.get("death_detect_start", 0) > 0:
-
-                    state["abort_macro"] = True
-                    with pico_queues[key].mutex: pico_queues[key].queue.clear()
-                    clear_movements_only(pico_queues[key])
-                    pico_queues[key].put({"action": "FORCE_RELEASE"})
-
-                    if state.get("sweep_active", False):
-                        pico_queues[key].put({"action": "SWEEP_STOP"})
-                        state["sweep_active"] = False
-
-                    if state.get("body_held", False):
-                        if picos.get(key) and pico_locks.get(key):
-                            send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 0)
-                        state["body_held"] = False
-
                     state["is_pulling"] = False
                     state["is_attacking"] = False
                     state["arrow_is_firing"] = False
                     state["has_fired_arrow"] = False
-
+                    _render_death_debug("SUSPECT_0.5S")
                     continue
 
                 abs_return_use = settings.get("abs_return_use", False)
@@ -21760,8 +21874,8 @@ def ai_commander_worker(target_pc):
                 cv2.putText(debug_img, "SHOP_ITEM_SCAN (0,20~255,358)", (5, 352), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 165, 255), 1)
                 # 👆👆 ------------------------------------------------------------------------- 👆👆
 
-                cv2.rectangle(debug_img, (max(0, w-180), 0), (w, min(h, 180)), (255, 0, 255), 1)
-                cv2.putText(debug_img, "DEATH_SCAN", (max(0, w-175), 55), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 255), 1)
+                cv2.rectangle(debug_img, (max(0, w-240), 0), (w, min(h, 220)), (255, 0, 255), 1)
+                cv2.putText(debug_img, "DEATH_SCAN", (max(0, w-235), 55), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 255), 1)
 
                 cv2.rectangle(debug_img, (215, 0), (300, 50), (0, 165, 255), 1)
                 cv2.putText(debug_img, "CLOSE_SCAN", (217, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 165, 255), 1)
