@@ -6813,30 +6813,7 @@ def pico_worker_thread(key):
             h_sleep(k_min, k_max)
             send_keyboard_key(p_serial, p_lock, kcode, 0)
 
-    def cure_silence_if_needed(spell_label="", ensure_f1=False, is_emergency=False):
-        """마법 시전 직전 우측 버프창에 qq/silence.png가 감지되면 GUI 독 설정과 무관하게 엔줄(F10)로 침묵 해제"""
-        st_s = ai_states.get(key)
-        scr_s = latest_frames.get(key)
-        if not st_s or scr_s is None:
-            return False
-        if not check_silence_debuff(scr_s):
-            st_s["is_silenced"] = False
-            st_s["silence_cure_fail_cnt"] = 0
-            return False
-        st_s["is_silenced"] = True
-        now_s = time.time()
-        cd_gap = 0.45 if is_emergency else 0.90
-        if now_s < st_s.get("silence_cure_cd", 0.0) or st_s.get("silence_cure_fail_cnt", 0) >= 3:
-            return False
-        st_s["silence_cure_cd"] = now_s + cd_gap
-        st_s["silence_cure_fail_cnt"] = st_s.get("silence_cure_fail_cnt", 0) + 1
-        dprint(key, f"🔇 [가스트 침묵 해제] 마법({spell_label}) 시전 직전 silence.png 감지! 엔줄(F10) 사용 후 시전합니다. ({st_s['silence_cure_fail_cnt']}/3)")
-        if ensure_f1:
-            k_tap(KEY_F1)
-            h_sleep(0.08, 0.12)
-        k_tap(KEY_ANTIDOTE)
-        h_sleep(0.16, 0.22)
-        return True
+    
 
     while True:
         try:
@@ -6957,17 +6934,14 @@ def pico_worker_thread(key):
             elif action == "TELEPORT":
                 k_tap(KEY_F1)
                 h_sleep(0.08, 0.12)
-                cure_silence_if_needed("TELEPORT", ensure_f1=False, is_emergency=True)
                 k_tap(KEY_F11)
                 h_sleep(0.12, 0.18)
 
             elif action == "TELEPORT_SPAM":
-                cure_silence_if_needed("TELEPORT_SPAM", ensure_f1=False, is_emergency=True)
                 k_tap(KEY_F11)
                 h_sleep(0.04, 0.08)
 
             elif action == "HEAL":
-                cure_silence_if_needed("HEAL", ensure_f1=False, is_emergency=True)
                 k_tap(KEY_HEAL)
                 h_sleep(0.09, 0.15)
                 k_tap(KEY_HEAL)
@@ -6997,7 +6971,6 @@ def pico_worker_thread(key):
                 h_sleep(0.015, 0.025)
 
             elif action == "BODY_TO_MIND":
-                cure_silence_if_needed("BODY_TO_MIND", ensure_f1=False, is_emergency=False)
                 if key in ai_states: ai_states[key]["last_body_time"] = time.time()
                 k_tap(KEY_F7)
 
@@ -13955,9 +13928,7 @@ def ai_commander_worker(target_pc):
                 state["antidote_giveup_until_clear"] = False
                 state["antidote_giveup_clear_cnt"] = 0
                 state["is_silenced"] = False
-                state["silence_cure_cd"] = 0.0
-                state["silence_cure_fail_cnt"] = 0
-                state["buff_f1_sil_retry"] = 0
+                state["next_silence_scan"] = 0.0
 
                 state["hp_danger_cd"] = curr_time + 1.5
                 state["abs_return_cd"] = curr_time + 1.5
@@ -14884,6 +14855,16 @@ def ai_commander_worker(target_pc):
                             is_poisoned = False
 
             state["is_poisoned"] = is_poisoned
+
+            if curr_time >= state.get("next_silence_scan", 0.0):
+                state["next_silence_scan"] = curr_time + 0.3
+                is_sil_now = check_silence_debuff(img_bgr) if is_dragon_1st_ok else False
+                was_sil = state.get("is_silenced", False)
+                state["is_silenced"] = is_sil_now
+                if is_sil_now and not was_sil:
+                    dprint(key, "🔇 [사일런스 감지] silence.png 포착! (감지 전용 모드)")
+                elif not is_sil_now and was_sil:
+                    dprint(key, "✅ [사일런스 해제] silence.png 소멸 확인.")
 
             is_pvp_mode = check_pvp_mode(img_bgr)
 
@@ -16195,12 +16176,6 @@ def ai_commander_worker(target_pc):
                                 dprint(key, "🌳 [어머니의 나무 이동] 바디 쿨타임 대기(3초) 후 마더트리(F3->F9) 시전!")
                                 time.sleep(g_val(3.0, 3.2))
 
-                                send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
-                                time.sleep(g_val(0.2, 0.3))
-                                if check_silence_debuff(latest_frames.get(key)):
-                                    dprint(key, "🔇 [가스트 침묵 해제] 어머니의 나무(F3>F9) 시전 전 silence.png 감지! 엔줄(F10)로 침묵을 해제합니다.")
-                                    send_keyboard_key(p_serial, p_lock, KEY_ANTIDOTE, 1, is_manual=True); time.sleep(g_val(0.04, 0.07)); send_keyboard_key(p_serial, p_lock, KEY_ANTIDOTE, 0, is_manual=True)
-                                    time.sleep(g_val(0.18, 0.25))
                                 send_keyboard_key(p_serial, p_lock, 196, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 196, 0, is_manual=True)
                                 time.sleep(g_val(0.3, 0.5))
                                 send_keyboard_key(p_serial, p_lock, 202, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 202, 0, is_manual=True)
@@ -21172,24 +21147,9 @@ def ai_commander_worker(target_pc):
                             can_use_body = not need_heal
 
                             if can_use_body:
-                                if check_silence_debuff(img_bgr):
-                                    state["is_silenced"] = True
-                                    if state.get("body_held", False):
-                                        if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 0, is_manual=True)
-                                        state["body_held"] = False
-                                    if curr_time >= state.get("silence_cure_cd", 0.0) and state.get("silence_cure_fail_cnt", 0) < 3:
-                                        state["silence_cure_cd"] = curr_time + 0.90
-                                        state["silence_cure_fail_cnt"] = state.get("silence_cure_fail_cnt", 0) + 1
-                                        pico_queues[key].put({"action": "ANTIDOTE", "is_spell": False})
-                                        dprint(key, f"🔇 [가스트 침묵 해제] 마을 엠탐 바디(F7) 전 silence.png 감지! 엔줄(F10)로 해제합니다. ({state['silence_cure_fail_cnt']}/3)")
-                                        state["cooldown"] = curr_time + g_val(0.25, 0.35)
-                                        continue
-                                else:
-                                    state["is_silenced"] = False
-                                    state["silence_cure_fail_cnt"] = 0
-                                    if not state.get("body_held", False):
-                                        if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 1)
-                                        state["body_held"] = True
+                                if not state.get("body_held", False):
+                                    if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], KEY_F7, 1)
+                                    state["body_held"] = True
                             else:
                                 released_key = False
                                 if state.get("body_held", False):
@@ -27064,49 +27024,6 @@ def ai_commander_worker(target_pc):
                         else:
                             target_page = b_info["page"]
                             state["buff_is_0mp"] = b_info["name"] in ["extra_f10", "blue_pot"]
-
-                            if not state["buff_is_0mp"]:
-                                if check_silence_debuff(img_bgr):
-                                    state["is_silenced"] = True
-                                    if state.get("silence_cure_fail_cnt", 0) >= 3 or state.get("buff_f1_sil_retry", 0) >= 3:
-                                        state["buff_f1_sil_retry"] = 0
-                                        dprint(key, f"🔇 [침묵 해제 3회 실패 ➔ 버프 보류] '{b_info['name']}' 마법 버프를 10초 뒤로 미루고 F1 복귀합니다.")
-                                        is_pb_elem_sil = bool(b_info["name"] == "element" and (state.get("req_party_buff", False) or state.get("buff_return_fsm") == "PARTY_BUFF_L_DONE"))
-                                        if is_pb_elem_sil:
-                                            state["req_party_buff"] = False
-                                            state["party_buff_status"] = "IDLE"
-                                            state["missed_party_buff"] = True
-                                            state["pb_caster_retry_cd"] = curr_time + 10.0
-                                            state["is_active_standby"] = False
-                                            state["designated_base_node"] = None
-                                            state["buff_return_fsm"] = "PARTY_WAIT" if settings.get("use_party_fixed", False) else "IDLE"
-                                        elif b_info["name"] != "cure_fallback" and not is_test:
-                                            state[f"buff_{b_info['name']}_time"] = curr_time + 10.0
-                                            save_buff_times(ai_states)
-                                        state["target_fsm"] = "BUFFING_RETURN_F1"
-                                        state["cooldown"] = curr_time + 0.1
-                                        continue
-                                    elif not is_f1_active:
-                                        state["buff_f1_sil_retry"] = state.get("buff_f1_sil_retry", 0) + 1
-                                        dprint(key, f"🔄 [침묵 해제 전 F1 확인 ({state['buff_f1_sil_retry']}/3)] F2/F3 오타건(축순 등) 방지를 위해 F1 전환 후 엔줄을 사용합니다.")
-                                        pico_queues[key].put({"action": "HOLD_KEY", "keycode": KEY_F1, "duration": g_val(0.08, 0.14)})
-                                        state["cooldown"] = curr_time + g_val(0.32, 0.42)
-                                        continue
-                                    elif curr_time >= state.get("silence_cure_cd", 0.0):
-                                        state["buff_f1_sil_retry"] = 0
-                                        state["silence_cure_cd"] = curr_time + 0.90
-                                        state["silence_cure_fail_cnt"] = state.get("silence_cure_fail_cnt", 0) + 1
-                                        pico_queues[key].put({"action": "ANTIDOTE", "is_spell": False})
-                                        dprint(key, f"🔇 [가스트 침묵 해제] 버프({b_info['name']}) 시전 전 silence.png 감지! 엔줄(F10)로 해제 후 버프를 시전합니다. ({state['silence_cure_fail_cnt']}/3)")
-                                        state["cooldown"] = curr_time + g_val(0.28, 0.38)
-                                        continue
-                                    else:
-                                        state["cooldown"] = curr_time + 0.08
-                                        continue
-                                else:
-                                    state["is_silenced"] = False
-                                    state["silence_cure_fail_cnt"] = 0
-                                    state["buff_f1_sil_retry"] = 0
 
                             if target_page == 1:
                                 state["buff_page_snap"] = None
@@ -34907,35 +34824,21 @@ def ai_commander_worker(target_pc):
 
                     if is_hold_body_mode:
                         if can_use_body:
-                            if check_silence_debuff(img_bgr):
-                                state["is_silenced"] = True
-                                if state.get("body_held", False):
-                                    if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], 200, 0, is_manual=True)
-                                    state["body_held"] = False
-                                if curr_time >= state.get("silence_cure_cd", 0.0) and state.get("silence_cure_fail_cnt", 0) < 3 and not state.get("hw_busy", False) and pico_queues[key].empty():
-                                    state["silence_cure_cd"] = curr_time + 0.90
-                                    state["silence_cure_fail_cnt"] = state.get("silence_cure_fail_cnt", 0) + 1
-                                    pico_queues[key].put({"action": "ANTIDOTE", "is_spell": False})
-                                    dprint(key, f"🔇 [가스트 침묵 해제] 홀드 바디(F7) 전 silence.png 감지! 엔줄(F10)로 해제합니다. ({state['silence_cure_fail_cnt']}/3)")
-                                    state["cooldown"] = max(state.get("cooldown", 0), curr_time + g_val(0.25, 0.35))
-                            else:
-                                state["is_silenced"] = False
-                                state["silence_cure_fail_cnt"] = 0
-                                if not state.get("body_held", False):
+                            if not state.get("body_held", False):
 
+                                if not state.get("hw_busy", False) and pico_queues[key].empty():
+                                    if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], 200, 1)
+                                    state["body_held"] = True
+                                    state["last_body_time"] = curr_time
+                                    state["body_refresh_timer"] = curr_time
+                                    if not state.get("is_mptam_mode", False):
+                                        dprint(key, "🔋 [딜러 무한 바디] 주변에 몹/템이 없습니다! 바디(F7)를 꾹 누르고 대기합니다.")
+                            else:
+
+                                if curr_time - state.get("body_refresh_timer", 0) > 3.0:
                                     if not state.get("hw_busy", False) and pico_queues[key].empty():
                                         if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], 200, 1)
-                                        state["body_held"] = True
-                                        state["last_body_time"] = curr_time
                                         state["body_refresh_timer"] = curr_time
-                                        if not state.get("is_mptam_mode", False):
-                                            dprint(key, "🔋 [딜러 무한 바디] 주변에 몹/템이 없습니다! 바디(F7)를 꾹 누르고 대기합니다.")
-                                else:
-
-                                    if curr_time - state.get("body_refresh_timer", 0) > 3.0:
-                                        if not state.get("hw_busy", False) and pico_queues[key].empty():
-                                            if picos.get(key) and pico_locks.get(key): send_keyboard_key(picos[key], pico_locks[key], 200, 1)
-                                            state["body_refresh_timer"] = curr_time
                         else:
                             released_key = False
                             if state.get("body_held", False):
