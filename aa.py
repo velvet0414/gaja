@@ -13298,6 +13298,7 @@ def ai_commander_worker(target_pc):
                                     elif state.get("portal_blind_mode", False) and min_portal_dist >= 15.0 and not state.get("back_node_escape_mode", False):
                                         dprint(key, "✅ [포탈 이탈 성공] 포탈과 15px 이상 멀어졌습니다! YOLO 눈을 다시 뜨고 사냥을 개시합니다.")
                                         state["portal_blind_mode"] = False
+                                        state["portal_tele_grace_time"] = max(state.get("portal_tele_grace_time", 0.0), curr_time + 3.0)
                                         state["cooldown"] = curr_time + 0.1
                                 else:
                                     if not state.get("back_node_escape_mode", False):
@@ -13466,7 +13467,7 @@ def ai_commander_worker(target_pc):
 
                                 is_party_tele_mode = settings.get("use_party_hunt", False) or settings.get("use_party_fixed", False)
 
-                                portal_limit = 5.0 if is_party_tele_mode else 16.5
+                                portal_limit = 5.0 if is_party_tele_mode else (13.0 if is_sudeon_bondon else 16.5)
                                 near_portal = (min_portal_dist < portal_limit)
 
                                 can_trigger_portal_tele = near_portal if is_party_tele_mode else (near_portal and not state.get("portal_blind_mode", False))
@@ -13477,6 +13478,13 @@ def ai_commander_worker(target_pc):
                                 # 👆👆 -----------------------------------------------------------------------------------------
 
                                 fsm_for_portal = str(state.get("target_fsm", ""))
+                                is_combat_for_portal = (
+                                    state.get("is_attacking", False) or
+                                    state.get("arrow_is_firing", False) or
+                                    fsm_for_portal in ["COMBAT", "COMBAT_PARK_VERIFY", "HOVER_WAIT", "SNAP_WAIT", "TARGET_AIMING", "HOVER_RETRY_WAIT", "HEINE_GMOB_VERIFY"]
+                                )
+                                if is_combat_for_portal and min_portal_dist > 5.0:
+                                    can_trigger_portal_tele = False
 
                                 is_safe_from_portal = state.get("town_thread_running", False) or fsm_for_portal.startswith("TOWN_MAINT") or fsm_for_portal.startswith("DEATH") or fsm_for_portal.startswith("F1_INIT") or fsm_for_portal in ["EMERGENCY_TELEPORT_VERIFY", "SHUTDOWN_WAIT", "PORTAL_DIVE_6F_RUSH", "PORTAL_DIVE_6F_RUSH_WAIT"]
 
@@ -14605,7 +14613,13 @@ def ai_commander_worker(target_pc):
                 state["is_out_of_zone"] = False
                 is_m_out_of_zone = False
 
-            if state.get("is_hunt_active", False) and not state.get("is_paused", False) and not is_in_town_or_death and not my_fsm_zone.startswith(("TOWN_MAINT", "DEATH", "BUFFING", "INV_CLEAN", "HK_HEAL", "CHAT_RECOVER")) and my_fsm_zone not in ["SHUTDOWN_WAIT", "EMERGENCY_TELEPORT_VERIFY", "BONDON5F_ESCAPE", "PORTAL_DIVE_6F_RUSH", "PORTAL_DIVE_6F_RUSH_WAIT"] and (is_party_zone_chk2 or is_solo_zone_mode) and is_m_out_of_zone and curr_map_pos and pc_graph and pc_graph.get("nodes"):
+            is_fighting_zone_early = (
+                state.get("is_attacking", False) or
+                state.get("arrow_is_firing", False) or
+                my_fsm_zone in ["COMBAT", "COMBAT_PARK_VERIFY", "HOVER_WAIT", "SNAP_WAIT", "TARGET_AIMING", "HOVER_RETRY_WAIT", "HEINE_GMOB_VERIFY", "BRAKE_WAIT", "WAIT_FOR_STOP", "MOTION_SNAP_BRAKE_WAIT", "MOTION_SNAP_SCANNING", "MOTION_SNAP_CHECK_SWORD"]
+            )
+
+            if state.get("is_hunt_active", False) and not state.get("is_paused", False) and not is_in_town_or_death and not is_fighting_zone_early and not my_fsm_zone.startswith(("TOWN_MAINT", "DEATH", "BUFFING", "INV_CLEAN", "HK_HEAL", "CHAT_RECOVER")) and my_fsm_zone not in ["SHUTDOWN_WAIT", "EMERGENCY_TELEPORT_VERIFY", "BONDON5F_ESCAPE", "PORTAL_DIVE_6F_RUSH", "PORTAL_DIVE_6F_RUSH_WAIT"] and (is_party_zone_chk2 or is_solo_zone_mode) and is_m_out_of_zone and curr_map_pos and pc_graph and pc_graph.get("nodes"):
                 curr_target_str = str(state.get("current_target_node", ""))
                 is_curr_target_valid_zone = False
                 raw_sp_set_early = {str(s) for s in pc_graph.get("special_nodes", [])}
@@ -17504,7 +17518,402 @@ def ai_commander_worker(target_pc):
                                             return 0.0, True
                                     return no_marker_start, False
 
-                                if "개미굴" in dungeon_name:
+                                if "개미굴" in dungeon_name and bool(globals().get("IS_SUB_CHAR_MODE", False)):
+                                    import re
+                                    match = re.search(r'(\d+)층', dungeon_name)
+                                    floor_num = match.group(1) if match else "1"
+                                    ant_book_path = f"qq/ant/ant{floor_num}_book.png"
+
+                                    if not os.path.exists(ant_book_path):
+                                        dprint(key, f"❌ [땜빵 개미굴 던전책] 이미지 파일이 없습니다: '{ant_book_path}' (일시정지)")
+                                        report_alert_to_cc(key, "NO_BOOK", "개미굴 책이미지 없음", f"[땜빵] {dungeon_name} 파일 누락: {ant_book_path}", force=True)
+                                        ai_states[key].update({"reentry_retry_cnt": 0, "is_paused": True, "target_fsm": "IDLE"})
+                                        return
+
+                                    ensure_minimap_open(check_time=1.5, pre_teleport=True)
+
+                                    book_opened = False
+                                    for bk_try in range(2):
+                                        scr_bk_pre = latest_frames.get(key)
+                                        bk_pre_gray = cv2.cvtColor(scr_bk_pre[130:355, 15:250], cv2.COLOR_BGR2GRAY) if (scr_bk_pre is not None and scr_bk_pre.shape[0] >= 355 and scr_bk_pre.shape[1] >= 250) else None
+                                        dprint(key, f"▶ [땜빵 개미굴 복귀] F3(2회) -> F8 (던전책) 오픈 시도 ({bk_try+1}/2) - 목표: {dungeon_name}")
+                                        send_keyboard_key(p_serial, p_lock, 196, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 196, 0, is_manual=True)
+                                        wait_with_heal(g_val(0.14, 0.22))
+                                        send_keyboard_key(p_serial, p_lock, 196, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 196, 0, is_manual=True)
+                                        wait_with_heal(g_val(0.22, 0.32))
+                                        send_keyboard_key(p_serial, p_lock, 201, 1, is_manual=True); time.sleep(g_val(0.05, 0.08)); send_keyboard_key(p_serial, p_lock, 201, 0, is_manual=True)
+
+                                        bk_wait_end = time.time() + 2.0
+                                        while time.time() < bk_wait_end:
+                                            wait_with_heal(0.1)
+                                            scr_bk = latest_frames.get(key)
+                                            if scr_bk is None:
+                                                continue
+                                            ic_img = globals().get("img_close")
+                                            ic_mask = globals().get("img_close_mask")
+                                            if ic_img is not None and scr_bk.shape[1] >= 300 and scr_bk.shape[0] >= 50:
+                                                try:
+                                                    c_roi_bk = scr_bk[0:50, 215:300]
+                                                    if c_roi_bk.shape[0] >= ic_img.shape[0] and c_roi_bk.shape[1] >= ic_img.shape[1]:
+                                                        res_bk = cv2.matchTemplate(c_roi_bk, ic_img, cv2.TM_CCORR_NORMED, mask=cv2.merge([ic_mask]*3)) if ic_mask is not None else cv2.matchTemplate(c_roi_bk, ic_img, cv2.TM_CCOEFF_NORMED)
+                                                        if cv2.minMaxLoc(res_bk)[1] >= 0.78:
+                                                            book_opened = True
+                                                            break
+                                                except Exception:
+                                                    pass
+                                            if bk_pre_gray is not None and scr_bk.shape[0] >= 355 and scr_bk.shape[1] >= 250:
+                                                bk_cur_gray = cv2.cvtColor(scr_bk[130:355, 15:250], cv2.COLOR_BGR2GRAY)
+                                                diff_bk = cv2.absdiff(bk_pre_gray, bk_cur_gray)
+                                                if cv2.countNonZero(cv2.threshold(diff_bk, 22, 255, cv2.THRESH_BINARY)[1]) >= 10000:
+                                                    book_opened = True
+                                                    break
+                                        if book_opened:
+                                            wait_with_heal(g_val(0.30, 0.50))
+                                            break
+
+                                    if not book_opened:
+                                        send_keyboard_key(p_serial, p_lock, 177, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 177, 0, is_manual=True)
+                                        wait_with_heal(g_val(0.10, 0.16))
+                                        send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                        report_alert_to_cc(key, "NO_BOOK", "던전기억책 없음", f"[땜빵] {dungeon_name} F3->F8 2회 시도 후 기억창 미출현 (일시정지)", force=True)
+                                        dprint(key, "🛑 [땜빵 개미굴 던전기억책 없음 확정] 기억창이 열리지 않아 일시정지합니다.")
+                                        ai_states[key].update({"reentry_retry_cnt": 0, "is_paused": True, "target_fsm": "IDLE"})
+                                        return
+
+                                    # 글자 가림 방지를 위해 목록 우측 빈 공간(X:175~200, Y:225~255)으로 커서 동기 이동
+                                    ai_states[key]["abort_macro"] = False
+                                    cur_x, cur_y = ai_states.get(key, {}).get("cursor_pos", [400, 300])
+                                    scr_book = latest_frames.get(key)
+                                    if scr_book is not None:
+                                        real_c = find_cursor_pos(scr_book, last_pos=(cur_x, cur_y), allow_full_scan=True)
+                                        if real_c:
+                                            cur_x, cur_y = real_c[0], real_c[1]
+                                            ai_states[key]["cursor_pos"] = [cur_x, cur_y]
+
+                                    park_x = int(round(g_val(175, 200)))
+                                    park_y = int(round(g_val(225, 255)))
+                                    dx_b, dy_b = park_x - cur_x, park_y - cur_y
+                                    dist_b = math.hypot(dx_b, dy_b)
+                                    if dist_b > 5.0:
+                                        dur_b = apply_human_variance(0.12 + 0.04 * math.log2((dist_b / 20.0) + 1.0)) * 1.2
+                                        deltas_b = generate_human_deltas(dx_b, dy_b, duration=dur_b, behavior="NORMAL", key=key)
+                                        if deltas_b:
+                                            send_macro_buffer(p_serial, p_lock, deltas_b, key)
+                                        ai_states[key]["cursor_pos"] = [park_x, park_y]
+                                    wait_with_heal(g_val(0.28, 0.42))
+
+                                    def wait_ant_book_scroll_stop(base_min=0.6, base_max=0.8):
+                                        wait_with_heal(g_val(base_min, base_max))
+                                        prev_g = None
+                                        stable_cnt = 0
+                                        stop_deadline = time.time() + 1.5
+                                        while time.time() < stop_deadline:
+                                            scr_st = latest_frames.get(key)
+                                            if scr_st is not None and scr_st.shape[0] >= 355 and scr_st.shape[1] >= 240:
+                                                cur_g = cv2.cvtColor(scr_st[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                                                if prev_g is not None and prev_g.shape == cur_g.shape:
+                                                    diff_st = cv2.absdiff(prev_g, cur_g)
+                                                    if cv2.countNonZero(cv2.threshold(diff_st, 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                                        stable_cnt += 1
+                                                        if stable_cnt >= 2:
+                                                            break
+                                                    else:
+                                                        stable_cnt = 0
+                                                prev_g = cur_g
+                                            wait_with_heal(g_val(0.10, 0.14))
+
+                                    def _decode_bgr_file(fpath):
+                                        with open(fpath, "rb") as _f:
+                                            _arr = np.asarray(bytearray(_f.read()), dtype=np.uint8)
+                                        _img = cv2.imdecode(_arr, cv2.IMREAD_UNCHANGED)
+                                        if _img is None:
+                                            return None
+                                        return _img[:, :, :3] if len(_img.shape) == 3 else cv2.cvtColor(_img, cv2.COLOR_GRAY2BGR)
+
+                                    target_tmpl_bgr = _decode_bgr_file(ant_book_path)
+                                    sibling_tmpls = []
+                                    if target_tmpl_bgr is not None:
+                                        t_h0, t_w0 = target_tmpl_bgr.shape[:2]
+                                        for f_i in range(1, 9):
+                                            if str(f_i) == str(floor_num):
+                                                continue
+                                            sib_p = f"qq/ant/ant{f_i}_book.png"
+                                            if os.path.exists(sib_p):
+                                                sib_bgr = _decode_bgr_file(sib_p)
+                                                if sib_bgr is not None:
+                                                    sh0, sw0 = sib_bgr.shape[:2]
+                                                    if abs(sw0 - t_w0) <= 18 and abs(sh0 - t_h0) <= 8:
+                                                        sibling_tmpls.append(sib_bgr)
+
+                                    def find_ant_book_exact():
+                                        if target_tmpl_bgr is None:
+                                            return None
+                                        scr_now = latest_frames.get(key)
+                                        if scr_now is None:
+                                            return None
+                                        h_scr, w_scr = scr_now.shape[:2]
+                                        search_area = scr_now[0:min(400, h_scr), 0:min(290, w_scr)]
+                                        th_h, tw_w = target_tmpl_bgr.shape[:2]
+                                        if search_area.shape[0] < th_h or search_area.shape[1] < tw_w:
+                                            return None
+
+                                        res_full = cv2.matchTemplate(search_area, target_tmpl_bgr, cv2.TM_CCOEFF_NORMED)
+                                        res_full = np.nan_to_num(res_full, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                                        temp_res = res_full.copy()
+
+                                        # 1순위: ant1_book ~ ant8_book 형제 층수 교차 비교 (다른 층 오클릭 원천 차단)
+                                        if sibling_tmpls:
+                                            max_sw = max(tw_w, max(s.shape[1] for s in sibling_tmpls))
+                                            max_sh = max(th_h, max(s.shape[0] for s in sibling_tmpls))
+                                            best_pos = None
+                                            best_rank = (-1.0, -1.0)
+
+                                            for _ in range(10):
+                                                _, max_v, _, max_l = cv2.minMaxLoc(temp_res)
+                                                if np.isnan(max_v) or np.isinf(max_v) or max_v < 0.80:
+                                                    break
+                                                cx, cy = max_l[0], max_l[1]
+                                                rx1 = max(0, cx - 10)
+                                                ry1 = max(0, cy - 4)
+                                                rx2 = min(search_area.shape[1], cx + max_sw + 10)
+                                                ry2 = min(search_area.shape[0], cy + max_sh + 4)
+                                                row_roi = search_area[ry1:ry2, rx1:rx2]
+
+                                                best_rival = -1.0
+                                                for sib_bgr in sibling_tmpls:
+                                                    if row_roi.shape[0] >= sib_bgr.shape[0] and row_roi.shape[1] >= sib_bgr.shape[1]:
+                                                        r_sib = cv2.matchTemplate(row_roi, sib_bgr, cv2.TM_CCOEFF_NORMED)
+                                                        r_sib = np.nan_to_num(r_sib, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                                                        sv = float(cv2.minMaxLoc(r_sib)[1])
+                                                        if sv > best_rival:
+                                                            best_rival = sv
+
+                                                margin = float(max_v) - best_rival
+                                                if float(max_v) >= 0.84 and margin >= 0.015:
+                                                    rank_now = (margin, float(max_v))
+                                                    if rank_now > best_rank:
+                                                        best_rank = rank_now
+                                                        best_pos = (cx + tw_w // 2, cy + th_h // 2)
+                                                cv2.circle(temp_res, max_l, 8, -1.0, -1)
+                                            if best_pos:
+                                                return best_pos
+                                            return None
+
+                                        # 2순위(백업): 형제 이미지가 없을 경우 숫자 영역 정밀 판독
+                                        if tw_w >= 40:
+                                            tmpl_gray = cv2.cvtColor(target_tmpl_bgr, cv2.COLOR_BGR2GRAY)
+                                            col_max = np.max(tmpl_gray, axis=0)
+                                            bright_cols = np.where(col_max >= min(180.0, float(np.mean(tmpl_gray)) + 35.0))[0]
+                                            right_x = int(bright_cols[-1]) if len(bright_cols) > 0 else (tw_w - 1)
+                                            if right_x >= 24:
+                                                dx1, dx2 = max(0, right_x - 23), min(tw_w, right_x - 9)
+                                            else:
+                                                dx1, dx2 = max(0, tw_w - 24), max(1, tw_w - 11)
+                                            digit_tmpl = tmpl_gray[:, dx1:dx2]
+                                            if digit_tmpl.size > 0 and float(np.std(digit_tmpl)) >= 5.0:
+                                                best_pos = None
+                                                best_d_score = -1.0
+                                                for _ in range(10):
+                                                    _, max_v, _, max_l = cv2.minMaxLoc(temp_res)
+                                                    if np.isnan(max_v) or np.isinf(max_v) or max_v < 0.80:
+                                                        break
+                                                    cx, cy = max_l[0], max_l[1]
+                                                    rx1 = max(0, cx + dx1 - 1)
+                                                    ry1 = max(0, cy - 1)
+                                                    rx2 = min(search_area.shape[1], cx + dx2 + 1)
+                                                    ry2 = min(search_area.shape[0], cy + th_h + 1)
+                                                    roi_d = cv2.cvtColor(search_area[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2GRAY)
+                                                    if roi_d.shape[0] >= digit_tmpl.shape[0] and roi_d.shape[1] >= digit_tmpl.shape[1] and float(np.std(roi_d)) >= 5.0:
+                                                        res_d = cv2.matchTemplate(roi_d, digit_tmpl, cv2.TM_CCOEFF_NORMED)
+                                                        res_d = np.nan_to_num(res_d, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                                                        d_score = float(cv2.minMaxLoc(res_d)[1])
+                                                        if d_score >= 0.85 and d_score > best_d_score:
+                                                            best_d_score = d_score
+                                                            best_pos = (cx + tw_w // 2, cy + th_h // 2)
+                                                    cv2.circle(temp_res, max_l, 8, -1.0, -1)
+                                                return best_pos
+
+                                        _, max_v, _, max_l = cv2.minMaxLoc(res_full)
+                                        if not (np.isnan(max_v) or np.isinf(max_v)) and max_v >= 0.90:
+                                            return (max_l[0] + tw_w // 2, max_l[1] + th_h // 2)
+                                        return None
+
+                                    # 35회 스크롤 다운 완료 후 완전 정지 상태에서 매칭 시작
+                                    dprint(key, f"🔽 [땜빵 개미굴 던전책] 35회 스크롤 다운 후 완전 정지 대기 및 '{ant_book_path}' 매칭을 시작합니다.")
+                                    for _ in range(35):
+                                        send_mouse_scroll(p_serial, p_lock, -1 * int(round(g_val(3, 6))))
+                                        wait_with_heal(g_val(0.08, 0.12))
+                                    wait_ant_book_scroll_stop(0.6, 0.8)
+
+                                    book_pos = None
+                                    for _ in range(5):
+                                        book_pos = find_ant_book_exact()
+                                        if book_pos:
+                                            break
+                                        wait_with_heal(g_val(0.15, 0.25))
+
+                                    # 35회 스크롤에서 살짝 미달/초과했을 때만 정지 후 보정 스캔 (하향 ➔ 상향)
+                                    if not book_pos:
+                                        dprint(key, f"🔎 [땜빵 개미굴 보정 탐색] 35회 정지 화면 미발견 ➔ 정지 후 하향/상향 보정 스캔 진행")
+                                        last_lg = None
+                                        same_bot = 0
+                                        for _ in range(6):
+                                            send_mouse_scroll(p_serial, p_lock, -1 * int(round(g_val(3, 5))))
+                                            wait_ant_book_scroll_stop(0.35, 0.45)
+                                            book_pos = find_ant_book_exact()
+                                            if book_pos:
+                                                break
+                                            scr_b = latest_frames.get(key)
+                                            if scr_b is not None and scr_b.shape[0] >= 355 and scr_b.shape[1] >= 240:
+                                                cur_lg = cv2.cvtColor(scr_b[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                                                if last_lg is not None and last_lg.shape == cur_lg.shape:
+                                                    if cv2.countNonZero(cv2.threshold(cv2.absdiff(last_lg, cur_lg), 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                                        same_bot += 1
+                                                        if same_bot >= 2:
+                                                            break
+                                                    else:
+                                                        same_bot = 0
+                                                last_lg = cur_lg
+
+                                    if not book_pos:
+                                        last_lg = None
+                                        same_top = 0
+                                        for _ in range(25):
+                                            send_mouse_scroll(p_serial, p_lock, int(round(g_val(3, 5))))
+                                            wait_ant_book_scroll_stop(0.35, 0.45)
+                                            book_pos = find_ant_book_exact()
+                                            if book_pos:
+                                                break
+                                            scr_t = latest_frames.get(key)
+                                            if scr_t is not None and scr_t.shape[0] >= 355 and scr_t.shape[1] >= 240:
+                                                cur_lg = cv2.cvtColor(scr_t[130:355, 15:240], cv2.COLOR_BGR2GRAY)
+                                                if last_lg is not None and last_lg.shape == cur_lg.shape:
+                                                    if cv2.countNonZero(cv2.threshold(cv2.absdiff(last_lg, cur_lg), 15, 255, cv2.THRESH_BINARY)[1]) < 40:
+                                                        same_top += 1
+                                                        if same_top >= 2:
+                                                            break
+                                                    else:
+                                                        same_top = 0
+                                                last_lg = cur_lg
+
+                                    if book_pos:
+                                        dprint(key, f"✅ [땜빵 개미굴 던전책 매칭 성공] '{ant_book_path}' 확정({book_pos[0]}, {book_pos[1]})! 원클릭 텔레포트합니다.")
+                                        safe_bx = book_pos[0] + int(round(g_val(-2, 2)))
+                                        safe_by = book_pos[1] + int(round(g_val(-2, 2)))
+                                        m_click_ack(safe_bx, safe_by, jx=0, jy=0, double=False, pre_delay=g_val(0.37, 0.72))
+
+                                        wait_with_heal(g_val(1.5, 2.5))
+                                        send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                        wait_with_heal(g_val(0.2, 0.4))
+
+                                        # 착지 확인 (ant_in.png 텍스트 또는 해당 층 미니맵 에지 매칭, 최대 12초)
+                                        ant_assets_bk = get_pc_assets(dungeon_name)
+                                        ant_edges_bk = ant_assets_bk.get("edges") if ant_assets_bk else None
+                                        ant_in_path = "qq/ant/ant_in.png"
+                                        ant_text_streak = 0
+                                        ant_map_streak = 0
+                                        ant_book_entered = False
+                                        ant_wait_start = time.time()
+
+                                        while time.time() - ant_wait_start < 12.0:
+                                            wait_with_heal(0.2)
+                                            scr_land = latest_frames.get(key)
+                                            if scr_land is None:
+                                                continue
+                                            h_sl, w_sl = scr_land.shape[:2]
+
+                                            if os.path.exists(ant_in_path):
+                                                c_y1 = max(0, min(h_sl, globals().get("ANT_IN_Y1", 420)))
+                                                c_y2 = max(0, min(h_sl, globals().get("ANT_IN_Y2", 485)))
+                                                c_x1 = max(0, min(w_sl, globals().get("ANT_IN_X1", 0)))
+                                                c_x2 = max(0, min(w_sl, globals().get("ANT_IN_X2", 150)))
+                                                if c_x2 > c_x1 and c_y2 > c_y1:
+                                                    try:
+                                                        if "ant_in_img" not in loaded_models:
+                                                            bgra = cv2.imread(ant_in_path, cv2.IMREAD_UNCHANGED)
+                                                            if bgra is not None and len(bgra.shape) == 3 and bgra.shape[2] == 4:
+                                                                loaded_models["ant_in_img"] = {"color": cv2.cvtColor(bgra[:, :, :3], cv2.COLOR_BGR2GRAY), "mask": bgra[:, :, 3]}
+                                                            else:
+                                                                loaded_models["ant_in_img"] = {"color": cv2.imread(ant_in_path, cv2.IMREAD_GRAYSCALE), "mask": None}
+                                                        ant_in_tmpl = loaded_models.get("ant_in_img")
+                                                        if ant_in_tmpl and ant_in_tmpl["color"] is not None:
+                                                            roi_gray_a = cv2.cvtColor(scr_land[c_y1:c_y2, c_x1:c_x2], cv2.COLOR_BGR2GRAY)
+                                                            if roi_gray_a.shape[0] >= ant_in_tmpl["color"].shape[0] and roi_gray_a.shape[1] >= ant_in_tmpl["color"].shape[1]:
+                                                                res_a = cv2.matchTemplate(roi_gray_a, ant_in_tmpl["color"], cv2.TM_CCORR_NORMED, mask=ant_in_tmpl["mask"]) if ant_in_tmpl["mask"] is not None else cv2.matchTemplate(roi_gray_a, ant_in_tmpl["color"], cv2.TM_CCOEFF_NORMED)
+                                                                if cv2.minMaxLoc(res_a)[1] >= 0.85:
+                                                                    ant_text_streak += 1
+                                                                    if ant_text_streak >= 2:
+                                                                        ant_book_entered = True
+                                                                        dprint(key, f"🚪 [땜빵 개미굴 착지 확정] 진입 텍스트(ant_in.png) 2연속 확인! 즉시 사냥 개시!")
+                                                                        break
+                                                                else:
+                                                                    ant_text_streak = 0
+                                                    except Exception:
+                                                        ant_text_streak = 0
+
+                                            if not ant_book_entered and ant_edges_bk is not None and h_sl >= 125 and w_sl >= 140:
+                                                try:
+                                                    mm_g_a = cv2.cvtColor(scr_land[0:125, 0:140], cv2.COLOR_BGR2GRAY)
+                                                    cv2.circle(mm_g_a, (72, 64), 8, 128, -1)
+                                                    mm_edge_a = cv2.Canny(mm_g_a, 50, 150)
+                                                    if ant_edges_bk.shape[0] >= 125 and ant_edges_bk.shape[1] >= 140 and cv2.countNonZero(mm_edge_a) >= 80:
+                                                        res_ma = cv2.matchTemplate(ant_edges_bk, mm_edge_a, cv2.TM_CCOEFF_NORMED)
+                                                        _, max_v_ma, _, _ = cv2.minMaxLoc(res_ma)
+                                                        if not (np.isnan(max_v_ma) or np.isinf(max_v_ma)) and max_v_ma >= 0.35:
+                                                            ant_map_streak += 1
+                                                            if ant_map_streak >= 2:
+                                                                ant_book_entered = True
+                                                                dprint(key, f"🚪 [땜빵 개미굴 착지 확정] {dungeon_name} 미니맵 2연속 매칭({max_v_ma*100:.1f}%)! 즉시 사냥 개시!")
+                                                                break
+                                                        else:
+                                                            ant_map_streak = 0
+                                                except Exception:
+                                                    ant_map_streak = 0
+
+                                        if ant_book_entered:
+                                            ai_states[key].pop("override_dungeon_name", None)
+                                            ai_states[key].update({
+                                                "target_fsm": "IDLE",
+                                                "town_done_logged": False,
+                                                "dungeon_map_pos": None,
+                                                "dungeon_last_map_pos": None,
+                                                "last_full_scan_time": 0.0,
+                                                "dungeon_global_path": [],
+                                                "current_target_node": None,
+                                                "is_pulling": False,
+                                                "is_attacking": False,
+                                                "arrow_is_firing": False,
+                                                "reentry_retry_cnt": 0,
+                                                "portal_tele_grace_time": max(ai_states[key].get("portal_tele_grace_time", 0.0), time.time() + 5.0),
+                                                "cooldown": time.time() + g_val(0.8, 1.2)
+                                            })
+                                            send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                        else:
+                                            retry_cnt = ai_states.get(key, {}).get("reentry_retry_cnt", 0) + 1
+                                            ai_states[key]["reentry_retry_cnt"] = retry_cnt
+                                            if retry_cnt > 3:
+                                                dprint(key, "❌ [땜빵 개미굴 던전책 3아웃] 3회 연속 착지 확인 실패! 비상 귀환(F8) 후 마을 정비로 넘깁니다.")
+                                                send_keyboard_key(p_serial, p_lock, 201, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 201, 0, is_manual=True)
+                                                ai_states[key].update({"reentry_retry_cnt": 0, "target_fsm": "SHUTDOWN_WAIT", "shutdown_timer": time.time() + g_val(1.8, 2.2)})
+                                            else:
+                                                dprint(key, f"⏳ [땜빵 개미굴 착지 미확인] 12초 내 진입 미확인! 30초 대기 후 던전책 복귀를 재시도합니다. ({retry_cnt}/3)")
+                                                ai_states[key].update({"target_fsm": "TOWN_MAINT_REENTRY_WAIT", "reentry_wait_start": time.time()})
+                                    else:
+                                        send_keyboard_key(p_serial, p_lock, 177, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 177, 0, is_manual=True)
+                                        wait_with_heal(g_val(0.10, 0.16))
+                                        send_keyboard_key(p_serial, p_lock, 194, 1, is_manual=True); time.sleep(g_val(0.04, 0.08)); send_keyboard_key(p_serial, p_lock, 194, 0, is_manual=True)
+                                        retry_cnt = ai_states.get(key, {}).get("reentry_retry_cnt", 0) + 1
+                                        ai_states[key]["reentry_retry_cnt"] = retry_cnt
+                                        if retry_cnt > 3:
+                                            dprint(key, f"🛑 [땜빵 개미굴 던전책 목록 미발견] '{ant_book_path}' 3회 연속 미발견으로 일시정지합니다.")
+                                            report_alert_to_cc(key, "NO_BOOK", "던전기억책 목록 미발견", f"[땜빵] {dungeon_name} 던전책에서 {ant_book_path} 3회 미발견 (일시정지)", force=True)
+                                            ai_states[key].update({"reentry_retry_cnt": 0, "is_paused": True, "target_fsm": "IDLE"})
+                                            return
+                                        else:
+                                            dprint(key, f"⚠️ [땜빵 개미굴 던전책 미발견] '{ant_book_path}'을 찾지 못했습니다. 30초 후 재시도합니다. ({retry_cnt}/3)")
+                                            ai_states[key].update({"target_fsm": "TOWN_MAINT_REENTRY_WAIT", "reentry_wait_start": time.time()})
+
+                                elif "개미굴" in dungeon_name:
                                     import re
                                     match = re.search(r'(\d+)층', dungeon_name)
                                     floor_num = match.group(1) if match else "1"
@@ -29151,6 +29560,7 @@ def ai_commander_worker(target_pc):
                                     limit = g_val(1.5, 2.1)
                                     state["retry_timeout"] = curr_time + limit
                                     state["cooldown"] = curr_time + g_val(0.05, 0.07)
+                    action_taken = True
 
                 elif not action_taken and state.get("target_fsm") == "COMBAT":
                     if curr_time >= state.get("humanize_cd", 0):
@@ -33428,7 +33838,7 @@ def ai_commander_worker(target_pc):
                 is_mptam_invalid_fsm = fsm_mptam_chk.startswith("TOWN_MAINT") or fsm_mptam_chk in ["SHUTDOWN_WAIT", "EMERGENCY_TELEPORT_VERIFY", "PARTY_BUFF_L_DONE", "PORTAL_DIVE_6F_RUSH", "PORTAL_DIVE_6F_RUSH_WAIT"] or fsm_mptam_chk.startswith("DEATH") or fsm_mptam_chk.startswith("BUFFING") or is_pb_busy_for_mptam
 
                 if not action_taken and use_mptam and not state.get("is_mptam_mode", False) and mp <= mptam_start_mp and not is_help_busy and allow_mptam_block and not is_mptam_invalid_fsm and not state.get("moving_to_mptam_partner", False):
-                    active_combat_fsms_local = ["COMBAT", "HOVER_WAIT", "SNAP_WAIT", "PRE_TARGET_YOLO_WAIT", "PRE_TARGET_MOTION_CHECK", "PRE_TARGET_LOCKED", "MOTION_SNAP_BRAKE_WAIT", "MOTION_SNAP_SCANNING", "MOTION_SNAP_CHECK_SWORD", "TARGET_AIMING", "WAIT_FOR_STOP"]
+                    active_combat_fsms_local = ["COMBAT", "COMBAT_PARK_VERIFY", "HOVER_WAIT", "SNAP_WAIT", "PRE_TARGET_YOLO_WAIT", "PRE_TARGET_MOTION_CHECK", "PRE_TARGET_LOCKED", "MOTION_SNAP_BRAKE_WAIT", "MOTION_SNAP_SCANNING", "MOTION_SNAP_CHECK_SWORD", "TARGET_AIMING", "WAIT_FOR_STOP", "BRAKE_WAIT", "HOVER_RETRY_WAIT", "HEINE_GMOB_VERIFY"]
                     is_currently_fighting = state.get("is_attacking", False) or state.get("arrow_is_firing", False) or str(state.get("target_fsm", "")) in active_combat_fsms_local
 
                     party_mptam_tele_use = settings.get("party_mptam_tele_use", False)
@@ -33439,7 +33849,7 @@ def ai_commander_worker(target_pc):
                     if settings.get("use_party_fixed", False):
                         force_party_tele = False
 
-                    if (is_party_hunt and not force_party_tele) or (not is_party_hunt and not tele_hunt_enabled):
+                    if not force_party_tele:
 
                         if state.get("is_out_of_zone", False):
                             dprint(key, "🚨 [이탈 구역 엠탐] Zone 밖으로 밀려난 상태입니다! 제자리에서 즉각 엠탐을 실시합니다.")
@@ -33459,7 +33869,6 @@ def ai_commander_worker(target_pc):
                             if not state.get("pending_mptam", False):
                                 dprint(key, f"⏳ [엠탐 예약] 마나가 고갈되었습니다! 현재 치고 있는 몹까지만 잡고 엠탐에 돌입합니다.")
                                 state["pending_mptam"] = True
-                            continue
                         else:
 
                             dprint(key, f"💤 [엠탐 돌입] 교전 종료 상태! 파트너 기다리지 않고 내가 직접 제자리 엠탐을 개시합니다.")
