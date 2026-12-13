@@ -716,10 +716,12 @@ def report_alert_to_cc(key, code, title, detail, force=False):
         if not force and code_s in _ALERT_ACTIVE_CODES and (now_t - _ALERT_ACTIVE_CODES[code_s] < 3600.0):
             return False
         _ALERT_ACTIVE_CODES[code_s] = now_t
+    char_name_s = str(current_settings.get(key, {}).get("char_name", "")).strip()
     payload = {
         "action": "ALERT",
         "pc_num": pc_num,
         "mini_key": str(key),
+        "char_name": char_name_s,
         "code": code_s,
         "title": str(title),
         "detail": str(detail)
@@ -1003,6 +1005,9 @@ def _alert_handle_resolved_codes(key, resolved_list):
             st["alert_weapon_broken_events"] = []
             st["alert_weapon_normal_streak"] = 0
             st["alert_weapon_last_broken_t"] = 0.0
+        elif c == "NO_HASTE":
+            st["no_haste_wait_chat_clear"] = True
+            st["no_haste_clear_streak"] = 0
         dprint(key, f"✅ [군주컴 완료 수신] '{c}' 상황 종료 및 감지 타이머 초기화 완료.")
 
 def _alert_record_exp_event(key):
@@ -21877,7 +21882,7 @@ def ai_commander_worker(target_pc):
 
                     state["last_arrow_loop_time"] = curr_time
 
-                if ret_cond in ["헤이없음", "두가지다"]:
+                if ret_cond in ["은화살부족", "헤이없음", "두가지다"]:
                     fsm_for_haste = str(state.get("target_fsm", ""))
 
                     dng_name_haste_check = settings.get("dungeon_name", "")
@@ -21939,7 +21944,15 @@ def ai_commander_worker(target_pc):
                                                 missing_reason = f"채팅창 헤이풀림 감지({max_val_haste*100:.1f}%)"
                                         except: pass
 
+                                    # 💡 귀환 없이 보고만 한 경우 기존 채팅 문구가 스크롤되어 사라질 때까지 재보고 차단
+                                    if not is_detected_missing and state.get("no_haste_wait_chat_clear", False):
+                                        state["no_haste_clear_streak"] = state.get("no_haste_clear_streak", 0) + 1
+                                        if state["no_haste_clear_streak"] >= 2:
+                                            state["no_haste_wait_chat_clear"] = False
+                                            state["no_haste_clear_streak"] = 0
+
                                 if is_detected_missing:
+                                    state["no_haste_clear_streak"] = 0
                                     state["last_haste_time"] = 0.0
                                     state["used_gangchol"] = False
                                     state["is_real_buff_received"] = False
@@ -21950,9 +21963,22 @@ def ai_commander_worker(target_pc):
                                         if curr_time > state.get("last_chat_dbg_log3", 0):
                                             dprint(key, f"🚨 [마을 내 헤이 증발] 정비 중 헤이 풀림 확정! 정비 완료 후 버프장소로 가도록 장부 리셋. ({missing_reason})")
                                             state["last_chat_dbg_log3"] = curr_time + 10.0
-                                    else:
+                                    elif ret_cond in ["헤이없음", "두가지다"]:
                                         force_haste_return = True
                                         dprint(key, f"🚨 [헤이 증발 확정] {missing_reason}! 쉴드 없이 즉각 귀환 발동!")
+                                    else:
+                                        # 💡 귀환조건이 '은화살부족'만 선택된 경우: 귀환 생략 & 커맨드컴 보고
+                                        if not state.get("no_haste_wait_chat_clear", False):
+                                            state["no_haste_wait_chat_clear"] = True
+                                            dng_h_lbl = str(state.get("override_dungeon_name") or settings.get("dungeon_name", ""))
+                                            c_name_h = str(settings.get("char_name", "")).strip()
+                                            name_tag_h = f"({c_name_h}) " if c_name_h else ""
+                                            sent_ok = report_alert_to_cc(
+                                                key, "NO_HASTE", "헤이없음",
+                                                f"[{dng_h_lbl}] {name_tag_h}{missing_reason} (은화살부족 모드: 귀환 생략)"
+                                            )
+                                            if sent_ok:
+                                                dprint(key, f"📢 [헤이없음 보고] {missing_reason} ➔ 귀환하지 않고 커맨드컴에 보고 완료!")
 
                         state["last_haste_loop_time"] = curr_time
 
@@ -21988,6 +22014,8 @@ def ai_commander_worker(target_pc):
                         state["haste_empty_start"] = 0
                         state["haste_visible_start"] = 0
                         state["next_haste_scan"] = 0
+                        state["no_haste_wait_chat_clear"] = False
+                        state["no_haste_clear_streak"] = 0
 
                 if state.get("drag_aborted", False):
                     state["drag_aborted"] = False
