@@ -17824,26 +17824,76 @@ def ai_commander_worker(target_pc):
                                         if search_area.shape[0] < th_h or search_area.shape[1] < tw_w:
                                             return None
 
+                                        # 맨 우측 끝 숫자('1'~'8') 글자 1개 영역만 정밀 추출
+                                        tmpl_gray = cv2.cvtColor(target_tmpl_bgr, cv2.COLOR_BGR2GRAY)
+                                        col_max = np.max(tmpl_gray, axis=0)
+                                        col_thr = max(95.0, min(145.0, float(np.mean(tmpl_gray)) + 28.0))
+                                        bright_cols = np.where(col_max >= col_thr)[0]
+                                        right_x = int(bright_cols[-1]) if len(bright_cols) > 0 else (tw_w - 1)
+
+                                        digit_left = right_x
+                                        while digit_left > 0 and col_max[digit_left - 1] >= col_thr:
+                                            digit_left -= 1
+
+                                        d_width = right_x - digit_left + 1
+                                        if 4 <= d_width <= 13:
+                                            dx1 = max(0, digit_left - 1)
+                                            dx2 = min(tw_w, right_x + 2)
+                                        else:
+                                            dx1 = max(0, right_x - 8)
+                                            dx2 = min(tw_w, right_x + 2)
+
+                                        digit_tmpl = tmpl_gray[:, dx1:dx2]
+                                        has_valid_digit = (digit_tmpl.size > 0 and digit_tmpl.shape[1] >= 4 and float(np.std(digit_tmpl)) >= 5.0)
+
                                         res_full = cv2.matchTemplate(search_area, target_tmpl_bgr, cv2.TM_CCOEFF_NORMED)
                                         res_full = np.nan_to_num(res_full, nan=-1.0, posinf=-1.0, neginf=-1.0)
                                         temp_res = res_full.copy()
 
-                                        # 1순위: ant1_book ~ ant8_book 형제 층수 교차 비교 (다른 층 오클릭 원천 차단)
-                                        if sibling_tmpls:
-                                            max_sw = max(tw_w, max(s.shape[1] for s in sibling_tmpls))
-                                            max_sh = max(th_h, max(s.shape[0] for s in sibling_tmpls))
-                                            best_pos = None
-                                            best_rank = (-1.0, -1.0)
+                                        max_sw = max(tw_w, max(s.shape[1] for s in sibling_tmpls)) if sibling_tmpls else tw_w
+                                        max_sh = max(th_h, max(s.shape[0] for s in sibling_tmpls)) if sibling_tmpls else th_h
 
-                                            for _ in range(10):
-                                                _, max_v, _, max_l = cv2.minMaxLoc(temp_res)
-                                                if np.isnan(max_v) or np.isinf(max_v) or max_v < 0.80:
-                                                    break
-                                                cx, cy = max_l[0], max_l[1]
-                                                rx1 = max(0, cx - 10)
-                                                ry1 = max(0, cy - 4)
-                                                rx2 = min(search_area.shape[1], cx + max_sw + 10)
-                                                ry2 = min(search_area.shape[0], cy + max_sh + 4)
+                                        best_pos = None
+                                        best_total_score = -1.0
+
+                                        for _ in range(16):
+                                            _, max_v, _, max_l = cv2.minMaxLoc(temp_res)
+                                            if np.isnan(max_v) or np.isinf(max_v) or max_v < 0.80:
+                                                break
+                                            cx, cy = max_l[0], max_l[1]
+
+                                            # 1) 끝 숫자('1'~'8') 모양(CCOEFF) + 픽셀차이(SQDIFF) 이중 정밀 검증
+                                            d_corr = float(max_v)
+                                            d_sim = float(max_v)
+                                            if has_valid_digit:
+                                                drx1 = max(0, cx + dx1 - 2)
+                                                dry1 = max(0, cy - 1)
+                                                drx2 = min(search_area.shape[1], cx + dx2 + 2)
+                                                dry2 = min(search_area.shape[0], cy + th_h + 1)
+                                                roi_d = cv2.cvtColor(search_area[dry1:dry2, drx1:drx2], cv2.COLOR_BGR2GRAY)
+                                                if roi_d.shape[0] < digit_tmpl.shape[0] or roi_d.shape[1] < digit_tmpl.shape[1] or float(np.std(roi_d)) < 5.0:
+                                                    cv2.circle(temp_res, max_l, 8, -1.0, -1)
+                                                    continue
+
+                                                res_dc = cv2.matchTemplate(roi_d, digit_tmpl, cv2.TM_CCOEFF_NORMED)
+                                                res_dc = np.nan_to_num(res_dc, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                                                d_corr = float(cv2.minMaxLoc(res_dc)[1])
+
+                                                res_ds = cv2.matchTemplate(roi_d, digit_tmpl, cv2.TM_SQDIFF_NORMED)
+                                                res_ds = np.nan_to_num(res_ds, nan=1.0, posinf=1.0, neginf=1.0)
+                                                d_sq = float(cv2.minMaxLoc(res_ds)[0])
+                                                d_sim = 1.0 - d_sq
+
+                                                if d_corr < 0.86 or d_sq > 0.16:
+                                                    cv2.circle(temp_res, max_l, 8, -1.0, -1)
+                                                    continue
+
+                                            # 2) 형제 이미지 거부권(Veto): 다른 층 이미지가 현재 줄에서 더 높게 매칭되면 탈락
+                                            if sibling_tmpls:
+                                                rx1 = max(0, cx - 6)
+                                                ry1 = max(0, cy - 2)
+                                                rx2 = min(search_area.shape[1], cx + max_sw + 6)
+                                                ry2 = min(search_area.shape[0], cy + max_sh + 2)
                                                 row_roi = search_area[ry1:ry2, rx1:rx2]
 
                                                 best_rival = -1.0
@@ -17855,55 +17905,20 @@ def ai_commander_worker(target_pc):
                                                         if sv > best_rival:
                                                             best_rival = sv
 
-                                                margin = float(max_v) - best_rival
-                                                if float(max_v) >= 0.84 and margin >= 0.015:
-                                                    rank_now = (margin, float(max_v))
-                                                    if rank_now > best_rank:
-                                                        best_rank = rank_now
-                                                        best_pos = (cx + tw_w // 2, cy + th_h // 2)
-                                                cv2.circle(temp_res, max_l, 8, -1.0, -1)
-                                            if best_pos:
-                                                return best_pos
-                                            return None
-
-                                        # 2순위(백업): 형제 이미지가 없을 경우 숫자 영역 정밀 판독
-                                        if tw_w >= 40:
-                                            tmpl_gray = cv2.cvtColor(target_tmpl_bgr, cv2.COLOR_BGR2GRAY)
-                                            col_max = np.max(tmpl_gray, axis=0)
-                                            bright_cols = np.where(col_max >= min(180.0, float(np.mean(tmpl_gray)) + 35.0))[0]
-                                            right_x = int(bright_cols[-1]) if len(bright_cols) > 0 else (tw_w - 1)
-                                            if right_x >= 24:
-                                                dx1, dx2 = max(0, right_x - 23), min(tw_w, right_x - 9)
-                                            else:
-                                                dx1, dx2 = max(0, tw_w - 24), max(1, tw_w - 11)
-                                            digit_tmpl = tmpl_gray[:, dx1:dx2]
-                                            if digit_tmpl.size > 0 and float(np.std(digit_tmpl)) >= 5.0:
-                                                best_pos = None
-                                                best_d_score = -1.0
-                                                for _ in range(10):
-                                                    _, max_v, _, max_l = cv2.minMaxLoc(temp_res)
-                                                    if np.isnan(max_v) or np.isinf(max_v) or max_v < 0.80:
-                                                        break
-                                                    cx, cy = max_l[0], max_l[1]
-                                                    rx1 = max(0, cx + dx1 - 1)
-                                                    ry1 = max(0, cy - 1)
-                                                    rx2 = min(search_area.shape[1], cx + dx2 + 1)
-                                                    ry2 = min(search_area.shape[0], cy + th_h + 1)
-                                                    roi_d = cv2.cvtColor(search_area[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2GRAY)
-                                                    if roi_d.shape[0] >= digit_tmpl.shape[0] and roi_d.shape[1] >= digit_tmpl.shape[1] and float(np.std(roi_d)) >= 5.0:
-                                                        res_d = cv2.matchTemplate(roi_d, digit_tmpl, cv2.TM_CCOEFF_NORMED)
-                                                        res_d = np.nan_to_num(res_d, nan=-1.0, posinf=-1.0, neginf=-1.0)
-                                                        d_score = float(cv2.minMaxLoc(res_d)[1])
-                                                        if d_score >= 0.85 and d_score > best_d_score:
-                                                            best_d_score = d_score
-                                                            best_pos = (cx + tw_w // 2, cy + th_h // 2)
+                                                if best_rival >= float(max_v) - 0.005:
                                                     cv2.circle(temp_res, max_l, 8, -1.0, -1)
-                                                return best_pos
+                                                    continue
 
-                                        _, max_v, _, max_l = cv2.minMaxLoc(res_full)
-                                        if not (np.isnan(max_v) or np.isinf(max_v)) and max_v >= 0.90:
-                                            return (max_l[0] + tw_w // 2, max_l[1] + th_h // 2)
-                                        return None
+                                            # 3) 끝 숫자 일치율 가중 종합 점수로 최종 1등 선정
+                                            if float(max_v) >= 0.83:
+                                                total_s = (d_corr * 2.0) + d_sim + float(max_v)
+                                                if total_s > best_total_score:
+                                                    best_total_score = total_s
+                                                    best_pos = (cx + tw_w // 2, cy + th_h // 2)
+
+                                            cv2.circle(temp_res, max_l, 8, -1.0, -1)
+
+                                        return best_pos
 
                                     # 40회 스크롤 다운 완료 후 완전 정지 상태에서 매칭 시작
                                     dprint(key, f"🔽 [땜빵 개미굴 던전책] 40회 스크롤 다운 후 완전 정지 대기 및 '{ant_book_path}' 매칭을 시작합니다.")
