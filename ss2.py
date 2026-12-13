@@ -10974,6 +10974,19 @@ def _format_alert_pc_tts(pc_num, mini_key):
         return f"{pc_s}번"
     return f"{_num_to_sino_kor(pc_s)} 다시 {_num_to_sino_kor(m_s)}" if m_s else f"{pc_s}번"
 
+def _format_dungeon_tts(dungeon_str):
+    import re
+    s = str(dungeon_str or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r'event\s*(\d+)', lambda m: f"이벤트 {_num_to_sino_kor(m.group(1))}", s, flags=re.IGNORECASE)
+    s = re.sub(r'(\d+)\s*to\s*(\d+)', lambda m: f"{_num_to_sino_kor(m.group(1))}에서 {_num_to_sino_kor(m.group(2))}", s, flags=re.IGNORECASE)
+    s = re.sub(r'(\d+)\s*-\s*(\d+)', lambda m: f" {_num_to_sino_kor(m.group(1))} 다시 {_num_to_sino_kor(m.group(2))}", s)
+    s = re.sub(r'(\d+)\s*층', lambda m: f" {_num_to_sino_kor(m.group(1))}층", s)
+    s = s.replace("-", " ")
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s
+
 def _get_toplevel_hwnd(win_obj):
     try:
         win_obj.update_idletasks()
@@ -11372,7 +11385,7 @@ def _refresh_alert_board_ui(popup_if_new=False):
                     command=lambda p=p_num, m=m_key: _select_live_stream(p, m)
                 ).pack(side="right", padx=2)
 
-def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip="", char_name=""):
+def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip="", char_name="", dungeon=""):
     global _alert_last_tts_time
     now_t_ev = time.time()
     pc_str = str(pc_num).strip()
@@ -11382,7 +11395,9 @@ def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip="", c
     a_key = f"{pc_str}|{mini_str}|{code_str}"
 
     is_new = False
+    hb_dungeon = ""
     with alert_board_lock:
+        hb_dungeon = str(mini_heartbeats.get(f"{pc_str}|{mini_str}", {}).get("dungeon", "")).strip()
         if a_key in active_alerts:
             active_alerts[a_key]["last_seen"] = now_t_ev
             active_alerts[a_key]["detail"] = str(detail)
@@ -11411,10 +11426,33 @@ def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip="", c
         print(f"🚨 [관제 알림 접수] {lbl_with_name} | {title} ({detail})")
         if alert_sound_var.get() and (now_t_ev - _alert_last_tts_time >= 2.5):
             _alert_last_tts_time = now_t_ev
-            if char_name_str:
-                tts_txt = f"{_format_alert_pc_tts(pc_str, mini_str)}, {char_name_str}, {title}"
+            if code_str == "NO_HASTE":
+                dng_for_tts = str(dungeon).strip()
+                if not dng_for_tts:
+                    import re
+                    m_dng = re.match(r'^\[([^\]]+)\]', str(detail).strip())
+                    if m_dng:
+                        cand_dng = m_dng.group(1).strip()
+                        if " / " in cand_dng:
+                            cand_dng = cand_dng.rsplit(" / ", 1)[-1].strip()
+                        if cand_dng and cand_dng != char_name_str:
+                            dng_for_tts = cand_dng
+                if not dng_for_tts:
+                    dng_for_tts = hb_dungeon
+
+                tts_parts = [_format_alert_pc_tts(pc_str, mini_str)]
+                if char_name_str:
+                    tts_parts.append(char_name_str)
+                dng_tts_str = _format_dungeon_tts(dng_for_tts)
+                if dng_tts_str:
+                    tts_parts.append(dng_tts_str)
+                tts_parts.append("헤이없음")
+                tts_txt = ", ".join(tts_parts)
             else:
-                tts_txt = f"{_format_alert_pc_tts(pc_str, mini_str)}, {title}"
+                if char_name_str:
+                    tts_txt = f"{_format_alert_pc_tts(pc_str, mini_str)}, {char_name_str}, {title}"
+                else:
+                    tts_txt = f"{_format_alert_pc_tts(pc_str, mini_str)}, {title}"
             threading.Thread(target=play_tts_alert, args=(tts_txt,), daemon=True).start()
         _GUI_TASK_QUEUE.put((_refresh_alert_board_ui, (True,)))
     else:
@@ -11601,7 +11639,8 @@ def alert_server_thread():
                         title = str(msg.get("title", code))
                         detail = str(msg.get("detail", ""))
                         char_name = str(msg.get("char_name", "")).strip()
-                        _register_alert_event(pc_num, mini_key, code, title, detail, client_ip=c_ip, char_name=char_name)
+                        dungeon_name = str(msg.get("dungeon", "")).strip()
+                        _register_alert_event(pc_num, mini_key, code, title, detail, client_ip=c_ip, char_name=char_name, dungeon=dungeon_name)
                         try:
                             c_sock.sendall((json.dumps({"status": "ok", "action": "ALERT_ACK"}, ensure_ascii=False) + "\n").encode("utf-8"))
                         except Exception:
