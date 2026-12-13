@@ -9889,29 +9889,86 @@ tk.Label(root, text="※ 수동 제어 후 원래 상태로 복귀하려면 [`] 
 # 💰 [장사 봇 무한 동력 엔진] Shop FSM 스레드
 # =====================================================================
 def auto_shop_worker_thread():
-    # 🚀 매칭률 기본값을 0.82(82%)로 싹 다 하향 조정!
+    # 🚀 매칭률 기본값을 0.82(82%)로 싹 다 하향 조정! (아이템 스캔은 색상 정밀 구분 모드 적용)
     def find_ww_img(img_bgr, name, threshold=0.82, log_key=None):
         if img_bgr is None or name not in WW_TEMPLATES: return None
         tmpl = WW_TEMPLATES[name]
         try:
-            method_name = ""
-            if tmpl["mask"] is not None:
-                method_name = "컬러 매칭 (TM_CCORR_NORMED + 마스크O)"
-                res = cv2.matchTemplate(img_bgr, tmpl["color"], cv2.TM_CCORR_NORMED, mask=cv2.merge([tmpl["mask"]]*3))
-            else:
-                method_name = "컬러 매칭 (TM_CCOEFF_NORMED + 마스크X)"
-                res = cv2.matchTemplate(img_bgr, tmpl["color"], cv2.TM_CCOEFF_NORMED)
-            
-            _, max_val, _, max_loc = cv2.minMaxLoc(res)
-            
-            if log_key and name not in ["shop", "godam", "pick", "ok"]:
-                import datetime
-                t = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
-                print(f"[{t}] [{log_key}] 🔎 [물건 스캔] 대상: '{name}' | 방식: {method_name} | 매칭률: {max_val*100:.1f}% (커트라인: {threshold*100:.0f}%)", flush=True)
+            tmpl_bgr = tmpl["color"]
+            tmpl_mask = tmpl["mask"]
+            th, tw = tmpl_bgr.shape[:2]
+            if img_bgr.shape[0] < th or img_bgr.shape[1] < tw:
+                return None
 
+            is_item_scan = name not in ["shop", "godam", "pick", "ok"]
+
+            if is_item_scan:
+                # 🎨 [색상 정밀 매칭] 모양만 같은 다른 색 물약(파란물약 vs 보라 용기) 오인식 원천 차단
+                if tmpl_mask is not None:
+                    method_name = "정밀 컬러 매칭 (TM_SQDIFF_NORMED + 마스크O)"
+                    res = cv2.matchTemplate(img_bgr, tmpl_bgr, cv2.TM_SQDIFF_NORMED, mask=cv2.merge([tmpl_mask]*3))
+                    valid_px = tmpl_mask > 128
+                else:
+                    method_name = "정밀 컬러 매칭 (TM_SQDIFF_NORMED + 마스크X)"
+                    res = cv2.matchTemplate(img_bgr, tmpl_bgr, cv2.TM_SQDIFF_NORMED)
+                    valid_px = np.ones((th, tw), dtype=bool)
+
+                res = np.nan_to_num(res, nan=1.0, posinf=1.0, neginf=1.0)
+                t_chroma = np.max(tmpl_bgr, axis=2).astype(np.int16) - np.min(tmpl_bgr, axis=2).astype(np.int16)
+                color_px = valid_px & (t_chroma >= 35)
+                check_px = color_px if np.count_nonzero(color_px) >= 15 else valid_px
+
+                res_work = res.copy()
+                best_score, best_color_err = -999.0, 999.0
+                found_pos = None
+
+                for _ in range(5):
+                    min_val, _, min_loc, _ = cv2.minMaxLoc(res_work)
+                    score = 1.0 - float(min_val)
+                    lx, ly = min_loc
+                    patch = img_bgr[ly:ly+th, lx:lx+tw]
+                    diff_bgr = np.abs(patch[check_px].astype(np.float32) - tmpl_bgr[check_px].astype(np.float32))
+                    max_ch_err = float(np.max(np.mean(diff_bgr, axis=0))) if diff_bgr.size > 0 else 999.0
+
+                    if score > best_score:
+                        best_score = score
+                        best_color_err = max_ch_err
+
+                    if score < threshold:
+                        break
+
+                    # R/G/B 중 차이가 가장 큰 채널의 평균 오차가 35 이하일 때만 동일 색상 아이템으로 확정
+                    if max_ch_err <= 35.0:
+                        found_pos = (lx + tw // 2, ly + th // 2)
+                        best_score = score
+                        best_color_err = max_ch_err
+                        break
+
+                    # 색상 불일치(예: 파란물약) 후보는 가리고 다음 후보 검사
+                    cv2.rectangle(
+                        res_work,
+                        (max(0, lx - tw // 2), max(0, ly - th // 2)),
+                        (min(res_work.shape[1] - 1, lx + tw // 2), min(res_work.shape[0] - 1, ly + th // 2)),
+                        1.0, -1
+                    )
+
+                if log_key:
+                    import datetime
+                    t = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+                    color_tag = "색상OK" if best_color_err <= 35.0 else "색상불일치차단"
+                    print(f"[{t}] [{log_key}] 🔎 [물건 스캔] 대상: '{name}' | 방식: {method_name} | 매칭률: {best_score*100:.1f}% (커트라인: {threshold*100:.0f}%) | 채널색차: {best_color_err:.1f} ({color_tag})", flush=True)
+
+                return found_pos
+
+            # 기존 UI(shop, godam, pick, ok) 매칭 방식 100% 보존
+            if tmpl_mask is not None:
+                res = cv2.matchTemplate(img_bgr, tmpl_bgr, cv2.TM_CCORR_NORMED, mask=cv2.merge([tmpl_mask]*3))
+            else:
+                res = cv2.matchTemplate(img_bgr, tmpl_bgr, cv2.TM_CCOEFF_NORMED)
+
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
             if max_val >= threshold:
-                h, w = tmpl["color"].shape[:2]
-                return (max_loc[0] + w//2, max_loc[1] + h//2)
+                return (max_loc[0] + tw // 2, max_loc[1] + th // 2)
         except Exception: pass
         return None
 
@@ -10125,8 +10182,8 @@ def auto_shop_worker_thread():
                 elif fsm == "WITHDRAW_ITEM":
                     if curr_time > state.get("shop_retry_timer", 0):
                         item_name = settings.get("shop_item", "yongi").lower()
-                        # 👑 [아이템 한정] 창고 물건 찾을 때는 89% 엄격 검사!
-                        pos = find_ww_img(img_bgr, item_name, 0.89, log_key=key) 
+                        # 👑 [아이템 한정] 창고 물건 찾을 때는 92% 엄격 검사!
+                        pos = find_ww_img(img_bgr, item_name, 0.92, log_key=key) 
                         
                         if pos:
                             # 🚀 [버그 수술 1] 큐 비우기! 아직 피코에 전송되지 않고 대기 중인 잔여 휠 스크롤 명령 물리적 폭파!
@@ -10139,8 +10196,8 @@ def auto_shop_worker_thread():
                             state["shop_retry_timer"] = curr_time + 0.8
                         else:
                             scroll_cnt = state.get("shop_scroll_count", 0)
-                            if scroll_cnt < 20:
-                                s_print(key, f"🔽 [장사 봇] 창고 리스트에 [{item_name}] 없음. 제자리에서 휠을 내립니다. (현재 {scroll_cnt+1}/20회)")
+                            if scroll_cnt < 50:
+                                s_print(key, f"🔽 [장사 봇] 창고 리스트에 [{item_name}] 없음. 제자리에서 휠을 내립니다. (현재 {scroll_cnt+1}/50회)")
                                 
                                 q.put({"action": "MOUSE_WHEEL", "amount": -1}) 
                                 q.put({"action": "WAIT", "delay_min": 0.15, "delay_max": 0.22}) # 🚀 속도 UP
@@ -10185,7 +10242,7 @@ def auto_shop_worker_thread():
                     if curr_time > state.get("shop_retry_timer", 0):
                         item_name = settings.get("shop_item", "yongi").lower()
                         # 🎯 0.8초 대기 후 완전히 멈춘 프레임에서 진정한 팩트 좌표 재스캔!
-                        pos = find_ww_img(img_bgr, item_name, 0.89, log_key=key) 
+                        pos = find_ww_img(img_bgr, item_name, 0.92, log_key=key) 
                         
                         if pos:
                             state["shop_scroll_count"] = 0 
