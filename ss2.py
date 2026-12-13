@@ -11321,6 +11321,8 @@ def _refresh_alert_board_ui(popup_if_new=False):
             elapsed_str = f"{em}분 {es}초" if em > 0 else f"{es}초"
             t_str = info.get("time_str", "")
             pc_label = _format_alert_pc_label(p_num, m_key)
+            char_name_ui = str(info.get("char_name", "")).strip()
+            pc_disp_label = f"{pc_label} {char_name_ui}" if char_name_ui else pc_label
             title_txt = info.get("title", info.get("code", "이상감지"))
             detail_txt = info.get("detail", "")
 
@@ -11329,7 +11331,7 @@ def _refresh_alert_board_ui(popup_if_new=False):
 
             top_line = tk.Frame(left_box, bg=row_bg)
             top_line.pack(fill="x")
-            tk.Label(top_line, text=f"[{pc_label}]", bg=row_bg, fg="#FFD54F", font=("맑은 고딕", 9, "bold")).pack(side="left")
+            tk.Label(top_line, text=f"[{pc_disp_label}]", bg=row_bg, fg="#FFD54F", font=("맑은 고딕", 9, "bold")).pack(side="left")
             tk.Label(top_line, text=f" {title_txt}", bg=row_bg, fg="#FF5252", font=("맑은 고딕", 9, "bold")).pack(side="left", padx=(2, 4))
             elapsed_lbl = tk.Label(top_line, text=f"({t_str} / {elapsed_str})", bg=row_bg, fg="#B0BEC5", font=("맑은 고딕", 8))
             elapsed_lbl.pack(side="left")
@@ -11370,12 +11372,13 @@ def _refresh_alert_board_ui(popup_if_new=False):
                     command=lambda p=p_num, m=m_key: _select_live_stream(p, m)
                 ).pack(side="right", padx=2)
 
-def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip=""):
+def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip="", char_name=""):
     global _alert_last_tts_time
     now_t_ev = time.time()
     pc_str = str(pc_num).strip()
     mini_str = str(mini_key).strip()
     code_str = str(code).strip()
+    char_name_str = str(char_name).strip()
     a_key = f"{pc_str}|{mini_str}|{code_str}"
 
     is_new = False
@@ -11383,12 +11386,15 @@ def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip=""):
         if a_key in active_alerts:
             active_alerts[a_key]["last_seen"] = now_t_ev
             active_alerts[a_key]["detail"] = str(detail)
+            if char_name_str:
+                active_alerts[a_key]["char_name"] = char_name_str
             active_alerts[a_key]["count"] = active_alerts[a_key].get("count", 1) + 1
         else:
             is_new = True
             active_alerts[a_key] = {
                 "pc_num": pc_str,
                 "mini_key": mini_str,
+                "char_name": char_name_str,
                 "code": code_str,
                 "title": str(title),
                 "detail": str(detail),
@@ -11401,10 +11407,14 @@ def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip=""):
 
     if is_new:
         pc_lbl_ev = _format_alert_pc_label(pc_str, mini_str)
-        print(f"🚨 [관제 알림 접수] {pc_lbl_ev} | {title} ({detail})")
+        lbl_with_name = f"{pc_lbl_ev} {char_name_str}" if char_name_str else pc_lbl_ev
+        print(f"🚨 [관제 알림 접수] {lbl_with_name} | {title} ({detail})")
         if alert_sound_var.get() and (now_t_ev - _alert_last_tts_time >= 2.5):
             _alert_last_tts_time = now_t_ev
-            tts_txt = f"{_format_alert_pc_tts(pc_str, mini_str)}, {title}"
+            if char_name_str:
+                tts_txt = f"{_format_alert_pc_tts(pc_str, mini_str)}, {char_name_str}, {title}"
+            else:
+                tts_txt = f"{_format_alert_pc_tts(pc_str, mini_str)}, {title}"
             threading.Thread(target=play_tts_alert, args=(tts_txt,), daemon=True).start()
         _GUI_TASK_QUEUE.put((_refresh_alert_board_ui, (True,)))
     else:
@@ -11590,7 +11600,8 @@ def alert_server_thread():
                         code = str(msg.get("code", "UNKNOWN"))
                         title = str(msg.get("title", code))
                         detail = str(msg.get("detail", ""))
-                        _register_alert_event(pc_num, mini_key, code, title, detail, client_ip=c_ip)
+                        char_name = str(msg.get("char_name", "")).strip()
+                        _register_alert_event(pc_num, mini_key, code, title, detail, client_ip=c_ip, char_name=char_name)
                         try:
                             c_sock.sendall((json.dumps({"status": "ok", "action": "ALERT_ACK"}, ensure_ascii=False) + "\n").encode("utf-8"))
                         except Exception:
