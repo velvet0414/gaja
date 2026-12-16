@@ -8954,8 +8954,8 @@ def ai_commander_worker(target_pc):
 
             if state.get("backup_hunt_active", state.get("is_hunt_active", False)) and not is_certi_mode:
                 
-                # 💡 [Deep Think 방어막] 우측에 Restart창이 떠서 사망 의심이 켜지면 쿨타임 무시하고 인증창/이용시간만료창부터 최우선 팩트 체크!
-                is_death_suspected = (state.get("death_detect_start", 0) > 0) or current_fsm.startswith("DEATH_RESTART")
+                # 💡 [Deep Think 방어막] 우측에 Restart창이 떠서 사망 의심/알림 5초 보류가 켜지면 쿨타임 무시하고 인증창/이용시간만료창부터 최우선 팩트 체크!
+                is_death_suspected = (state.get("death_detect_start", 0) > 0) or current_fsm.startswith("DEATH_RESTART") or bool(state.get("pending_death_alert"))
                 
                 if is_death_suspected or curr_time > state.get("next_certi_check", 0):
                     state["next_certi_check"] = curr_time + 1.0 
@@ -9005,6 +9005,13 @@ def ai_commander_worker(target_pc):
                         state["death_detect_start"] = 0 
                         state["last_death_val"] = 0.0
                         state["town_thread_running"] = False
+
+                        pending_da = state.pop("pending_death_alert", None)
+                        if pending_da is not None:
+                            if pending_da.get("was_chukssoon_entry", False):
+                                state["entry_fail_wait_60s"] = False
+                                state["entry_fail_wait_reason"] = ""
+                            dprint(key, f"🛡️ [사망 알림 취소] 리스창 감지 5초 이내 {detected_popup_type} 팝업 확인! 예약된 사망 알림({pending_da['code']})을 취소합니다.")
 
                         state["abort_macro"] = True
                         with pico_queues[key].mutex: pico_queues[key].queue.clear()
@@ -9161,6 +9168,21 @@ def ai_commander_worker(target_pc):
                 if _try_enter_desktop_recover(key, state, curr_time, "GAME_CLOSED", rec_reason, from_certi=False):
                     current_fsm = "CERTI_DESKTOP_RECOVER"
                     is_certi_mode = True
+
+            if not is_certi_mode:
+                pending_da = state.get("pending_death_alert")
+                if pending_da and curr_time >= pending_da.get("fire_at", 0.0):
+                    state.pop("pending_death_alert", None)
+                    report_alert_to_cc(
+                        key,
+                        pending_da["code"],
+                        pending_da["title"],
+                        pending_da["detail"],
+                        force=True
+                    )
+                    if pending_da.get("tts"):
+                        threading.Thread(target=play_tts_alert, args=(pending_da["tts"],), daemon=True).start()
+                    dprint(key, f"📢 [사망 알림 확정 발송] 리스창 감지 5초 경과 및 인증창 미감지 확인 ➔ 군주컴 알림({pending_da['code']})을 발송합니다.")
 
             # 🚨 [방어막 가동] 인증 모드에 진입했다면 인게임 처리 일절 스킵
             if is_certi_mode:
@@ -14947,28 +14969,34 @@ def ai_commander_worker(target_pc):
                             state["is_pulling"] = False; state["is_attacking"] = False; state["arrow_is_firing"] = False; state["has_fired_arrow"] = False
 
                         elif curr_time - state.get("death_detect_start", 0) >= 0.5:
-                            dprint(key, f"💀 [사망 절대 감지] 0.5초 연속 감지 확정! 모든 행동 강제 셧다운! 리스타트 정밀 클릭 모드 진입!")
+                            death_first_t = state.get("death_detect_start", curr_time)
+                            dprint(key, f"💀 [사망 절대 감지] 0.5초 연속 감지 확정! 리스타트 정밀 클릭 진입 & 리스창 감지 5초 후(인증창 미감지 시) 알림 발송 예약!")
                             state["death_detect_start"] = 0
 
+                            pc_num_str = current_pc_num if current_pc_num else "1"
                             if state.pop("chukssoon_entry_in_progress", False):
                                 fail_dng = state.pop("chukssoon_entry_dng", active_dungeon) or active_dungeon
                                 state["entry_fail_wait_60s"] = True
                                 state["entry_fail_wait_reason"] = f"{fail_dng} 진입 중 사망"
-                                report_alert_to_cc(
-                                    key, "ENTRY_FAIL", "사냥터 진입실패(사망)",
-                                    f"[{fail_dng}] 축순 사냥터 진입 중 사망 감지 ➔ 정비 완료 후 재진입 전 60초 대기",
-                                    force=True
-                                )
-                                dprint(key, f"🚨 [축순 사냥터 진입실패(사망)] {fail_dng} 진입 중 사망! 커맨드컴 보고 완료 ➔ 정비 후 출발 전 60초 대기를 예약합니다.")
+                                state["pending_death_alert"] = {
+                                    "fire_at": death_first_t + 5.0,
+                                    "code": "ENTRY_FAIL",
+                                    "title": "사냥터 진입실패(사망)",
+                                    "detail": f"[{fail_dng}] 축순 사냥터 진입 중 사망 감지 ➔ 정비 완료 후 재진입 전 60초 대기",
+                                    "tts": f"{pc_num_str}번 die",
+                                    "was_chukssoon_entry": True
+                                }
+                                dprint(key, f"⏳ [축순 진입실패(사망) 알림 5초 보류] {fail_dng} 진입 중 사망! 5초 내 인증창 미감지 시 커맨드컴 보고 예정.")
                             else:
-                                report_alert_to_cc(
-                                    key, "CHAR_DEATH", "캐릭터 사망",
-                                    f"[{active_dungeon}] 사냥 중 사망 감지 (직전상태:{fsm_death_chk} / HP:{hp:.1f}% MP:{mp:.1f}%)",
-                                    force=True
-                                )
-
-                            pc_num_str = current_pc_num if current_pc_num else "1"
-                            threading.Thread(target=play_tts_alert, args=(f"{pc_num_str}번 die",), daemon=True).start()
+                                state["pending_death_alert"] = {
+                                    "fire_at": death_first_t + 5.0,
+                                    "code": "CHAR_DEATH",
+                                    "title": "캐릭터 사망",
+                                    "detail": f"[{active_dungeon}] 사냥 중 사망 감지 (직전상태:{fsm_death_chk} / HP:{hp:.1f}% MP:{mp:.1f}%)",
+                                    "tts": f"{pc_num_str}번 die",
+                                    "was_chukssoon_entry": False
+                                }
+                                dprint(key, "⏳ [사망 알림 5초 보류] 인증창 동시 팝업 오알림 방지를 위해 리스창 감지 후 5초간 인증창 여부를 확인합니다.")
 
                             clear_movements_only(pico_queues[key])
                             with pico_queues[key].mutex: pico_queues[key].queue.clear()
@@ -35747,6 +35775,7 @@ def toggle_individual_hunt(key):
         state["manual_force_6"] = False
         state["chukssoon_entry_in_progress"] = False
         state["entry_fail_wait_60s"] = False
+        state.pop("pending_death_alert", None)
         state["certi_last_box"] = None
         state["certi_from_closed_game"] = False # 💡 수동 웹인증 버튼 잔여 플래그 완전 초기화!
 
