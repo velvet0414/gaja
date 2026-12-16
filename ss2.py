@@ -4317,10 +4317,10 @@ def generate_human_deltas(target_dx, target_dy, duration=None, behavior="NORMAL"
         noise_mult = g_val(1.0, 1.5) if random.random() < 0.3 else g_val(0.2, 0.5)
 
     elif behavior == "SHOP":
-        # 🐌 [장사 봇 전용 감속 마우스] 이전 패치가 너무 느려 답답했던 점을 개선하여 30% 속도 상향!
-        duration = g_val(0.16, 0.35) + (distance / 600.0) * g_val(0.15, 0.25)
-        overshoot_prob = 0.05 
-        noise_mult = g_val(0.3, 0.6)
+        # 🎯 [장사 봇 자연 가속 마우스] 기계적 급발진을 줄이고 사람 손 리듬에 맞춘 가우스 속도
+        duration = g_val(0.13, 0.24) + (distance / 700.0) * g_val(0.11, 0.18)
+        overshoot_prob = 0.04
+        noise_mult = g_val(0.30, 0.55)
 
     elif behavior == "DRAG":
         duration *= g_val(0.6, 0.8)
@@ -5181,11 +5181,11 @@ def pico_worker_thread(key):
             elif action == "UI_DRAG":
                 dx, dy = cmd.get("dx", 0), cmd.get("dy", 0)
                 send_mouse_click(p_serial, p_lock, 1, 1)
-                h_sleep(0.15, 0.25)
+                h_sleep(0.11, 0.19)
                 payload = list(generate_human_deltas(dx, dy, behavior="SHOP", key=key))
                 super_payload = [(px, py, 0) for px, py in payload]
                 send_super_packet_buffer(p_serial, p_lock, super_payload, key)
-                h_sleep(0.15, 0.25)
+                h_sleep(0.11, 0.19)
                 send_mouse_click(p_serial, p_lock, 1, 0)
                 if key in ai_states:
                     ai_states[key]["cursor_pos"][0] += (sum(p[0] for p in payload) - dx)
@@ -10008,12 +10008,13 @@ def auto_shop_worker_thread():
                     
                 fsm = state["shop_fsm"]
                 q = pico_queues[key]
+                hw_idle = q.empty() and not state.get("hw_busy", False)
                 import random 
                 import math 
                 
                 # 💡 [상태 1: 품절 감시]
                 if fsm == "MONITOR":
-                    if curr_time - state.get("last_shop_check", 0) > 1.0:
+                    if curr_time - state.get("last_shop_check", 0) > g_val(0.75, 1.15):
                         state["last_shop_check"] = curr_time
                         pos = find_ww_img(img_bgr, "shop", 0.82)
                         if not pos:
@@ -10022,9 +10023,9 @@ def auto_shop_worker_thread():
                             # 🚀 [요청 기능 2] 물건 완판 후 창고 찾기 전에 ESC 2~3회 타건하여 열려있는 인벤토리 닫기
                             esc_cnt = random.randint(2, 3)
                             for _ in range(esc_cnt):
-                                q.put({"action": "HOLD_KEY", "keycode": 177, "duration": g_val(0.06, 0.12)}) # 177: ESC키
-                                q.put({"action": "WAIT", "delay_min": 0.15, "delay_max": 0.22}) # 🚀 속도 UP
-                            q.put({"action": "WAIT", "delay_min": 0.3, "delay_max": 0.45}) # 🚀 속도 UP
+                                q.put({"action": "HOLD_KEY", "keycode": 177, "duration": g_val(0.05, 0.10)}) # 177: ESC키
+                                q.put({"action": "WAIT", "delay_min": 0.10, "delay_max": 0.18})
+                            q.put({"action": "WAIT", "delay_min": 0.22, "delay_max": 0.35})
                             
                             real_cursor = find_cursor_pos(img_bgr, last_pos=(400, 300), check_circle=True, allow_full_scan=True)
                             if real_cursor:
@@ -10032,12 +10033,13 @@ def auto_shop_worker_thread():
                                 s_print(key, f"🎯 [영점 조준] 마우스 위치 파악 완료! (X:{int(real_cursor[0])}, Y:{int(real_cursor[1])})")
 
                             state["shop_fsm"] = "GOTO_WAREHOUSE"
-                            state["shop_retry_timer"] = curr_time + 0.75 # 🚀 속도 UP
+                            state["shop_retry_timer"] = curr_time + g_val(0.20, 0.35)
                             state["pick_fail_count"] = 0 
+                            state["pick_poll_start"] = 0.0
                             
                 # 💡 [상태 2-1: 고담 찾기]
                 elif fsm == "GOTO_WAREHOUSE":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         pos = find_ww_img(img_bgr, "godam", 0.82)
                         if pos:
                             cx, cy = get_real_cursor(key, img_bgr, state)
@@ -10048,23 +10050,27 @@ def auto_shop_worker_thread():
                             s_print(key, f"🎯 [장사 봇] 창고지기 발견! 대화 시도.")
                             
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy}) 
-                            
-                            q.put({"action": "WAIT", "delay_min": 0.3, "delay_max": 0.45}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.14, "delay_max": 0.24})
                             q.put({"action": "SINGLE_ATTACK"})
-                            q.put({"action": "WAIT", "delay_min": 0.75, "delay_max": 1.1}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.32, "delay_max": 0.48})
                             state["cursor_pos"] = [target_x, target_y] 
                             state["shop_fsm"] = "CLICK_PICK"
-                            state["shop_retry_timer"] = curr_time + 1.5 # 🚀 속도 UP
+                            state["pick_poll_start"] = 0.0
+                            state["shop_retry_timer"] = curr_time + g_val(0.18, 0.30)
                         else:
                             s_print(key, "🏃 [장사 봇] 창고지기(고담) 찾는 중...")
-                            state["shop_retry_timer"] = curr_time + 0.75
+                            state["shop_retry_timer"] = curr_time + g_val(0.35, 0.55)
                             
-                # 💡 [상태 2-2: 물건 찾는다(pick.png) 클릭]
+                # 💡 [상태 2-2: 물건 찾는다(pick.png) 실시간 폴링 클릭]
                 elif fsm == "CLICK_PICK":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
+                        if state.get("pick_poll_start", 0.0) == 0.0:
+                            state["pick_poll_start"] = curr_time
+
                         pos = find_ww_img(img_bgr, "pick", 0.82)
                         if pos:
                             state["pick_fail_count"] = 0 
+                            state["pick_poll_start"] = 0.0
                             cx, cy = get_real_cursor(key, img_bgr, state)
                             
                             target_x = pos[0] + int(round(g_val(-2, 2)))
@@ -10074,65 +10080,71 @@ def auto_shop_worker_thread():
                             s_print(key, f"📜 [장사 봇] 대화창 '물건을 찾는다' 클릭! (Y축 +3px 하향 보정, 지터 X±2/Y±1)")
                             
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy}) 
-                            
-                            q.put({"action": "WAIT", "delay_min": 0.2, "delay_max": 0.35})
+                            q.put({"action": "WAIT", "delay_min": 0.13, "delay_max": 0.22})
                             q.put({"action": "SINGLE_ATTACK"})
-                            q.put({"action": "WAIT", "delay_min": 1.5, "delay_max": 1.8})
+                            q.put({"action": "WAIT", "delay_min": 0.35, "delay_max": 0.55})
                             
                             state["cursor_pos"] = [target_x, target_y]
                             state["shop_scroll_count"] = 0 
+                            state["wh_opened"] = False
+                            state["wh_open_poll_start"] = 0.0
                             state["shop_fsm"] = "WITHDRAW_ITEM"
-                            state["shop_retry_timer"] = curr_time + 2.2 
+                            state["shop_retry_timer"] = curr_time + g_val(0.18, 0.30)
                         else:
-                            fail_cnt = state.get("pick_fail_count", 0) + 1
-                            state["pick_fail_count"] = fail_cnt
-                            
-                            if fail_cnt >= 10:
-                                # 🚀 [3분 수면 모드] 10회 실패 시 끄지 않고, 3분(180초) 동안 동면 후 재시도!
-                                s_print(key, "💀 [장사봇 비상] '물건을 찾는다(pick.png)' 10회 탐색 실패! 3분(180초) 대기 후 다시 시도합니다.")
-                                state["pick_fail_count"] = 0
-                                
-                                esc_cnt = random.randint(3, 4)
-                                for _ in range(esc_cnt):
-                                    q.put({"action": "HOLD_KEY", "keycode": 177, "duration": g_val(0.06, 0.12)})
-                                    q.put({"action": "WAIT", "delay_min": 0.15, "delay_max": 0.25})
-                                q.put({"action": "WAIT", "delay_min": 0.4, "delay_max": 0.6})
-                                
-                                state["shop_fsm"] = "SLEEP_RECOVERY"
-                                state["shop_retry_timer"] = curr_time + 180.0 # ⏳ 여기서 180초의 가혹한 쿨타임(동면) 적용!
-                                state["last_sleep_log"] = curr_time
+                            # 🚀 대화창이 뜨는 동안 최대 1.2초간 실시간 폴링 (헛실패 방지)
+                            if curr_time - state["pick_poll_start"] < 1.2:
+                                state["shop_retry_timer"] = curr_time + g_val(0.06, 0.10)
                             else:
-                                # 🚀 [스마트 롤백] ESC 타건 후 NPC 가림 방지를 위해 마우스 중앙 이동 및 팩트 스캔 연계!
-                                s_print(key, f"⚠️ [장사 봇] 대화창(pick.png) 확인 실패 ({fail_cnt}/10). ESC 연타 및 마우스 중앙 이동 후 재도전합니다.")
+                                state["pick_poll_start"] = 0.0
+                                fail_cnt = state.get("pick_fail_count", 0) + 1
+                                state["pick_fail_count"] = fail_cnt
                                 
-                                # 1. 꼬인 대화창/인벤토리를 닫기 위해 ESC 3~4회 타건
-                                esc_cnt = random.randint(3, 4)
-                                for _ in range(esc_cnt):
-                                    q.put({"action": "HOLD_KEY", "keycode": 177, "duration": g_val(0.06, 0.12)})
-                                    q.put({"action": "WAIT", "delay_min": 0.15, "delay_max": 0.25})
-                                q.put({"action": "WAIT", "delay_min": 0.3, "delay_max": 0.5})
-                                
-                                # 2. 현재 커서 위치를 대충 잡고
-                                cx, cy = get_real_cursor(key, img_bgr, state)
-                                h, w = img_bgr.shape[:2]
-                                
-                                # 3. 화면 중앙 부근으로 마우스 휙 던지기 (NPC 툴팁 가림 방어)
-                                center_x = (w // 2) + int(random.gauss(0, 40))
-                                center_y = (h // 2) + int(random.gauss(0, 40))
-                                center_x = max(20, min(w - 20, center_x))
-                                center_y = max(5, min(int(h * 0.68), center_y))
-                                
-                                q.put({"action": "SHOP_HOVER", "dx": center_x - cx, "dy": center_y - cy})
-                                state["cursor_pos"] = [center_x, center_y]
-                                
-                                # 4. 던진 자리에서 팩트 커서를 스캔하기 위한 전용 대기 상태로 이관!
-                                state["shop_fsm"] = "VERIFY_CURSOR"
-                                state["shop_retry_timer"] = curr_time + 1.0 # 마우스 날아가는 시간 대기
+                                if fail_cnt >= 10:
+                                    # 🚀 [3분 수면 모드] 10회 실패 시 끄지 않고, 3분(180초) 동안 동면 후 재시도!
+                                    s_print(key, "💀 [장사봇 비상] '물건을 찾는다(pick.png)' 10회 탐색 실패! 3분(180초) 대기 후 다시 시도합니다.")
+                                    state["pick_fail_count"] = 0
+                                    
+                                    esc_cnt = random.randint(3, 4)
+                                    for _ in range(esc_cnt):
+                                        q.put({"action": "HOLD_KEY", "keycode": 177, "duration": g_val(0.05, 0.10)})
+                                        q.put({"action": "WAIT", "delay_min": 0.12, "delay_max": 0.20})
+                                    q.put({"action": "WAIT", "delay_min": 0.28, "delay_max": 0.45})
+                                    
+                                    state["shop_fsm"] = "SLEEP_RECOVERY"
+                                    state["shop_retry_timer"] = curr_time + 180.0 # ⏳ 여기서 180초의 가혹한 쿨타임(동면) 적용!
+                                    state["last_sleep_log"] = curr_time
+                                else:
+                                    # 🚀 [스마트 롤백] ESC 타건 후 NPC 가림 방지를 위해 마우스 중앙 이동 및 팩트 스캔 연계!
+                                    s_print(key, f"⚠️ [장사 봇] 대화창(pick.png) 확인 실패 ({fail_cnt}/10). ESC 연타 및 마우스 중앙 이동 후 재도전합니다.")
+                                    
+                                    # 1. 꼬인 대화창/인벤토리를 닫기 위해 ESC 3~4회 타건
+                                    esc_cnt = random.randint(3, 4)
+                                    for _ in range(esc_cnt):
+                                        q.put({"action": "HOLD_KEY", "keycode": 177, "duration": g_val(0.05, 0.10)})
+                                        q.put({"action": "WAIT", "delay_min": 0.12, "delay_max": 0.20})
+                                    q.put({"action": "WAIT", "delay_min": 0.25, "delay_max": 0.40})
+                                    
+                                    # 2. 현재 커서 위치를 대충 잡고
+                                    cx, cy = get_real_cursor(key, img_bgr, state)
+                                    h, w = img_bgr.shape[:2]
+                                    
+                                    # 3. 화면 중앙 부근으로 마우스 휙 던지기 (NPC 툴팁 가림 방어)
+                                    center_x = (w // 2) + int(random.gauss(0, 40))
+                                    center_y = (h // 2) + int(random.gauss(0, 40))
+                                    center_x = max(20, min(w - 20, center_x))
+                                    center_y = max(5, min(int(h * 0.68), center_y))
+                                    
+                                    q.put({"action": "SHOP_HOVER", "dx": center_x - cx, "dy": center_y - cy})
+                                    state["cursor_pos"] = [center_x, center_y]
+                                    
+                                    # 4. 던진 자리에서 팩트 커서를 스캔하기 위한 전용 대기 상태로 이관!
+                                    state["shop_fsm"] = "VERIFY_CURSOR"
+                                    state["shop_retry_timer"] = curr_time + g_val(0.45, 0.65)
 
                 # 💡 [상태 2-2-3: 마우스 던진 후 팩트 커서 스캔 (못 찾으면 비비면서 찾음)]
                 elif fsm == "VERIFY_CURSOR":
                     # 🚀 피코 하드웨어가 ESC 연타와 마우스 이동을 완전히 끝냈을 때만(q.empty) 팩트 판독!
-                    if curr_time > state.get("shop_retry_timer", 0) and q.empty() and not state.get("hw_busy", False):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         cx, cy = state.get("cursor_pos", [400, 300])
                         # 팩트 커서 스캔 발동!
                         real_pos = find_cursor_pos(img_bgr, last_pos=(cx, cy), check_circle=True, allow_full_scan=True)
@@ -10142,21 +10154,21 @@ def auto_shop_worker_thread():
                             state["cursor_pos"] = [real_pos[0], real_pos[1]]
                             # 위치를 팩트로 확인했으니 안전하게 창고지기 찾기로 롤백!
                             state["shop_fsm"] = "GOTO_WAREHOUSE"
-                            state["shop_retry_timer"] = curr_time + 0.5
+                            state["shop_retry_timer"] = curr_time + g_val(0.22, 0.36)
                         else:
                             # 🚨 못 찾았다면 마우스를 대각선 아래로 20~30픽셀씩 까딱까딱 움직이며 억지로 모습을 드러내게 만듦!
                             s_print(key, "⚠️ [장사 봇] 커서를 잃어버렸습니다! 조금씩 움직이면서 스캔을 시도합니다.")
                             h, w = img_bgr.shape[:2]
                             
-                            move_x = int(random.choice([-1, 1]) * random.uniform(20, 30))
-                            move_y = int(random.choice([-1, 1]) * random.uniform(20, 30))
+                            move_x = int(random.choice([-1, 1]) * g_val(20, 30))
+                            move_y = int(random.choice([-1, 1]) * g_val(20, 30))
                             
                             next_x = max(20, min(w - 20, cx + move_x))
                             next_y = max(5, min(int(h * 0.68), cy + move_y))
                             
                             q.put({"action": "SHOP_HOVER", "dx": next_x - cx, "dy": next_y - cy})
                             state["cursor_pos"] = [next_x, next_y]
-                            state["shop_retry_timer"] = curr_time + 0.5 
+                            state["shop_retry_timer"] = curr_time + g_val(0.32, 0.48)
 
                 # 💡 [상태 2-2-5: 3분 대기 (수면)]
                 elif fsm == "SLEEP_RECOVERY":
@@ -10176,34 +10188,55 @@ def auto_shop_worker_thread():
                         state["cursor_pos"] = [center_x, center_y]
                         
                         state["shop_fsm"] = "VERIFY_CURSOR"
-                        state["shop_retry_timer"] = curr_time + 1.0
+                        state["shop_retry_timer"] = curr_time + g_val(0.45, 0.65)
 
-                # 💡 [상태 2-3: 창고에서 아이템 빼기]
+                # 💡 [상태 2-3: 창고에서 아이템 빼기 (창고 휠 고속 유지 + 탐색/클릭 가우스 완화)]
                 elif fsm == "WITHDRAW_ITEM":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
+                        # 🚀 창고 UI(ok.png)가 실제로 열릴 때까지 최대 1.5초 폴링
+                        if not state.get("wh_opened", False):
+                            if state.get("wh_open_poll_start", 0.0) == 0.0:
+                                state["wh_open_poll_start"] = curr_time
+                            if find_ww_img(img_bgr, "ok", 0.82):
+                                state["wh_opened"] = True
+                            elif curr_time - state["wh_open_poll_start"] < 1.5:
+                                state["shop_retry_timer"] = curr_time + g_val(0.06, 0.10)
+                                continue
+                            else:
+                                state["wh_opened"] = True
+
                         item_name = settings.get("shop_item", "yongi").lower()
+                        h_wh, w_wh = img_bgr.shape[:2]
+                        wh_roi = img_bgr[:max(0, h_wh - 120), :min(w_wh, 520)]
                         # 👑 [아이템 한정] 창고 물건 찾을 때는 92% 엄격 검사!
-                        pos = find_ww_img(img_bgr, item_name, 0.92, log_key=key) 
+                        pos = find_ww_img(wh_roi, item_name, 0.92, log_key=key) 
                         
                         if pos:
-                            # 🚀 [버그 수술 1] 큐 비우기! 아직 피코에 전송되지 않고 대기 중인 잔여 휠 스크롤 명령 물리적 폭파!
+                            # 🚀 [관성 차단 1] 잔여 휠 명령 즉시 소각!
                             with q.mutex: q.queue.clear()
                             
-                            s_print(key, f"⏳ [장사 봇] 창고에서 [{item_name}] 포착! 잔여 휠 삭제 및 스크롤 관성 정지 0.8초 대기...")
+                            scrolled = state.get("shop_scroll_count", 0) > 0
+                            wait_t = g_val(0.28, 0.38) if scrolled else g_val(0.14, 0.24)
+                            s_print(key, f"⏳ [장사 봇] 창고에서 [{item_name}] 포착! 관성 정지 검증 대기 ({wait_t:.2f}초)...")
                             state["item_search_fail_count"] = 0 # 🚀 발견 성공 시 실패 카운트 초기화
+                            state["shop_was_scrolled"] = scrolled
+                            state["shop_inertia_back_tried"] = False
+                            state["shop_stable_prev_pos"] = pos
+                            state["shop_stable_hits"] = 0 if scrolled else 1
+                            state["shop_stable_start"] = curr_time
                             state["shop_fsm"] = "WITHDRAW_ITEM_STABLE"
-                            # 🚀 [버그 수술 2] 리니지 클라이언트의 부드러운 스크롤(관성)이 완전히 멈추도록 0.8초 픽스
-                            state["shop_retry_timer"] = curr_time + 0.8
+                            state["shop_retry_timer"] = curr_time + wait_t
                         else:
                             scroll_cnt = state.get("shop_scroll_count", 0)
                             if scroll_cnt < 50:
-                                s_print(key, f"🔽 [장사 봇] 창고 리스트에 [{item_name}] 없음. 제자리에서 휠을 내립니다. (현재 {scroll_cnt+1}/50회)")
+                                s_print(key, f"🔽 [장사 봇] 창고 리스트에 [{item_name}] 없음. aa 고속 2연타 휠(-3,-3) ({scroll_cnt+1}/50회)")
                                 
-                                q.put({"action": "MOUSE_WHEEL", "amount": -1}) 
-                                q.put({"action": "WAIT", "delay_min": 0.15, "delay_max": 0.22}) # 🚀 속도 UP
+                                q.put({"action": "MOUSE_WHEEL", "amount": -3})
+                                q.put({"action": "MOUSE_WHEEL", "amount": -3})
+                                q.put({"action": "WAIT", "delay_min": 0.10, "delay_max": 0.14})
                                 
                                 state["shop_scroll_count"] = scroll_cnt + 1
-                                state["shop_retry_timer"] = curr_time + 0.3 # 🚀 속도 UP
+                                state["shop_retry_timer"] = curr_time + g_val(0.03, 0.05)
                             else:
                                 fail_cnt = state.get("item_search_fail_count", 0) + 1
                                 state["item_search_fail_count"] = fail_cnt
@@ -10220,9 +10253,9 @@ def auto_shop_worker_thread():
                                     # 1. 꼬인 대화창/인벤토리를 닫기 위해 ESC 3~4회 타건
                                     esc_cnt = random.randint(3, 4)
                                     for _ in range(esc_cnt):
-                                        q.put({"action": "HOLD_KEY", "keycode": 177, "duration": g_val(0.06, 0.12)})
-                                        q.put({"action": "WAIT", "delay_min": 0.15, "delay_max": 0.25})
-                                    q.put({"action": "WAIT", "delay_min": 0.3, "delay_max": 0.5})
+                                        q.put({"action": "HOLD_KEY", "keycode": 177, "duration": g_val(0.05, 0.10)})
+                                        q.put({"action": "WAIT", "delay_min": 0.12, "delay_max": 0.20})
+                                    q.put({"action": "WAIT", "delay_min": 0.25, "delay_max": 0.40})
                                     
                                     # 2. 툴팁 가림 방지 및 팩트 스캔을 위해 마우스를 화면 중앙 부근으로 던짐
                                     cx, cy = get_real_cursor(key, img_bgr, state)
@@ -10235,16 +10268,29 @@ def auto_shop_worker_thread():
                                     
                                     # 3. 팩트 스캔 후 창고지기 찾기(GOTO_WAREHOUSE)로 돌아가는 루틴으로 이관
                                     state["shop_fsm"] = "VERIFY_CURSOR"
-                                    state["shop_retry_timer"] = curr_time + 1.0
+                                    state["shop_retry_timer"] = curr_time + g_val(0.45, 0.65)
 
-                # 👇👇👇 [신규 추가] 스크롤 관성 정지 후 팩트 좌표 타격 👇👇👇
+                # 💡 [상태 2-3-2: 연속 2회 좌표 고정 확인(관성 0% 검증) 후 자연 리듬 타격]
                 elif fsm == "WITHDRAW_ITEM_STABLE":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         item_name = settings.get("shop_item", "yongi").lower()
-                        # 🎯 0.8초 대기 후 완전히 멈춘 프레임에서 진정한 팩트 좌표 재스캔!
-                        pos = find_ww_img(img_bgr, item_name, 0.92, log_key=key) 
+                        h_wh, w_wh = img_bgr.shape[:2]
+                        wh_roi = img_bgr[:max(0, h_wh - 120), :min(w_wh, 520)]
+                        pos = find_ww_img(wh_roi, item_name, 0.92, log_key=key) 
                         
                         if pos:
+                            prev_pos = state.get("shop_stable_prev_pos")
+                            if prev_pos and abs(pos[0] - prev_pos[0]) <= 2 and abs(pos[1] - prev_pos[1]) <= 2:
+                                state["shop_stable_hits"] = state.get("shop_stable_hits", 0) + 1
+                            else:
+                                # 아직 스크롤 관성으로 좌표가 미끄러지는 중 ➔ 새 좌표로 갱신 후 짧게 재검증!
+                                state["shop_stable_prev_pos"] = pos
+                                state["shop_stable_hits"] = 0
+
+                            if state.get("shop_stable_hits", 0) < 2 and (curr_time - state.get("shop_stable_start", curr_time) < 1.0):
+                                state["shop_retry_timer"] = curr_time + g_val(0.06, 0.10)
+                                continue
+
                             state["shop_scroll_count"] = 0 
                             cx, cy = get_real_cursor(key, img_bgr, state)
                             qty = str(settings.get("shop_qty", "5000"))
@@ -10253,29 +10299,38 @@ def auto_shop_worker_thread():
                             # 🚀 [완벽 수술 3] Y좌표를 7픽셀 강제로 끌어올려 아이템 칸의 '상단 안전구역'을 찌르도록 보정! (밑 템 클릭 원천 차단)
                             target_y = pos[1] - 7 + int(random.gauss(0, 2))
                             
-                            s_print(key, f"📦 [장사 봇] 스크롤 안정화 완료! 상단 안전 좌표(Y:{target_y})에 [{item_name}] {qty}개 인출 시도.")
+                            s_print(key, f"📦 [장사 봇] 좌표 완전 정지 확인! 상단 안전 좌표(Y:{target_y})에 [{item_name}] {qty}개 인출 시도.")
                             
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy}) 
-                            
-                            q.put({"action": "WAIT", "delay_min": 0.2, "delay_max": 0.35}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.13, "delay_max": 0.23})
                             q.put({"action": "SINGLE_ATTACK"})
-                            
-                            q.put({"action": "WAIT", "delay_min": 0.6, "delay_max": 0.9}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.35, "delay_max": 0.52})
                             q.put({"action": "TYPE_STRING", "text": qty + "\n"}) 
-                            q.put({"action": "WAIT", "delay_min": 0.6, "delay_max": 0.9}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.30, "delay_max": 0.46})
                             
                             state["cursor_pos"] = [target_x, target_y]
                             state["shop_fsm"] = "CLOSE_WAREHOUSE"
-                            state["shop_retry_timer"] = curr_time + 1.8 # 🚀 속도 UP
+                            state["shop_retry_timer"] = curr_time + g_val(0.20, 0.34)
                         else:
-                            # 🚀 관성 탓에 아이템이 화면 밖이나 위아래로 밀려났다면 다시 탐색 (오작동 방지)
-                            s_print(key, f"⚠️ [장사 봇] 스크롤 관성 여파로 물건이 빗나갔습니다. 다시 탐색합니다.")
-                            state["shop_fsm"] = "WITHDRAW_ITEM"
-                            state["shop_retry_timer"] = curr_time + 0.1
+                            # 🚀 [aa 방식 관성 이탈 복구] -3,-3 관성으로 윗줄 위로 지나갔으면 +3으로 1회 되돌려 재포착!
+                            if state.get("shop_was_scrolled", False) and not state.get("shop_inertia_back_tried", False):
+                                state["shop_inertia_back_tried"] = True
+                                state["shop_stable_prev_pos"] = None
+                                state["shop_stable_hits"] = 0
+                                state["shop_stable_start"] = curr_time
+                                s_print(key, f"⚠️ [장사 봇] 관성으로 [{item_name}] 이탈! 휠 위로(+3) 되돌려 재포착합니다.")
+                                q.put({"action": "MOUSE_WHEEL", "amount": 3})
+                                q.put({"action": "WAIT", "delay_min": 0.28, "delay_max": 0.35})
+                                state["shop_retry_timer"] = curr_time + g_val(0.03, 0.05)
+                            else:
+                                state["shop_inertia_back_tried"] = False
+                                s_print(key, f"⚠️ [장사 봇] 스크롤 관성 여파로 물건이 빗나갔습니다. 다시 탐색합니다.")
+                                state["shop_fsm"] = "WITHDRAW_ITEM"
+                                state["shop_retry_timer"] = curr_time + g_val(0.08, 0.14)
                             
                 # 💡 [상태 2-4: 창고 닫기 (ok.png)]
                 elif fsm == "CLOSE_WAREHOUSE":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         pos = find_ww_img(img_bgr, "ok", 0.82)
                         if pos:
                             cx, cy = get_real_cursor(key, img_bgr, state)
@@ -10285,33 +10340,32 @@ def auto_shop_worker_thread():
                             target_y = pos[1] + int(random.gauss(0, 2))
                             
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy})
-                            
-                            q.put({"action": "WAIT", "delay_min": 0.2, "delay_max": 0.35}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.13, "delay_max": 0.22})
                             q.put({"action": "SINGLE_ATTACK"})
-                            q.put({"action": "WAIT", "delay_min": 0.75, "delay_max": 1.1}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.38, "delay_max": 0.58})
                             state["cursor_pos"] = [target_x, target_y]
                             state["shop_fsm"] = "OPEN_SHOP"
-                            state["shop_retry_timer"] = curr_time + 1.5 # 🚀 속도 UP
+                            state["shop_retry_timer"] = curr_time + g_val(0.22, 0.36)
                         else:
-                            state["shop_retry_timer"] = curr_time + 0.75 # 🚀 속도 UP
+                            state["shop_retry_timer"] = curr_time + g_val(0.22, 0.35)
                             
                 # 💡 [상태 3-1: 상점 개설 F5]
                 elif fsm == "OPEN_SHOP":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         s_print(key, "⛺ [장사 봇] 상점 개설 시도 (F5 -> Y -> Enter)")
-                        q.put({"action": "HOLD_KEY", "keycode": KEY_F5, "duration": g_val(0.06, 0.12)})
-                        q.put({"action": "WAIT", "delay_min": 0.35, "delay_max": 0.55}) # 🚀 속도 UP
+                        q.put({"action": "HOLD_KEY", "keycode": KEY_F5, "duration": g_val(0.06, 0.11)})
+                        q.put({"action": "WAIT", "delay_min": 0.28, "delay_max": 0.42})
                         q.put({"action": "TYPE_STRING", "text": "y\n"})
-                        q.put({"action": "WAIT", "delay_min": 1.1, "delay_max": 1.5}) # 🚀 속도 UP
+                        q.put({"action": "WAIT", "delay_min": 0.50, "delay_max": 0.75})
                         
                         state["shop_fsm"] = "WAIT_SHOP_UI"
-                        state["shop_retry_timer"] = curr_time + 0.1 # 🚀 하드웨어 큐(q) 검사로 넘김
+                        state["shop_retry_timer"] = curr_time + g_val(0.12, 0.20)
                         state["shop_poll_start"] = 0 # 폴링 타이머 초기화
                         
                 # 💡 [상태 3-2: 샵 열리는 것 확인]
                 elif fsm == "WAIT_SHOP_UI":
                     # 1. 큐(q)가 완전히 비워지고 피코의 움직임이 끝났을 때부터 폴링(실시간 감시) 시작!
-                    if q.empty() and not state.get("hw_busy", False):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         if state.get("shop_poll_start", 0) == 0:
                             state["shop_poll_start"] = curr_time # 하드웨어 완료된 정확한 시점을 기록
 
@@ -10322,19 +10376,19 @@ def auto_shop_worker_thread():
                             state["shop_ui_pos"] = pos
                             state["shop_scroll_count"] = 0 
                             state["shop_fsm"] = "DRAG_ITEM"
-                            state["shop_retry_timer"] = curr_time + 0.75 
+                            state["shop_retry_timer"] = curr_time + g_val(0.25, 0.42)
                             state["shop_poll_start"] = 0 # 다음을 위해 초기화
                         else:
                             # 2. 발견 못 했더라도 즉시 실패처리하지 않고 1.5초 동안 루프 돌면서 계속 감시!
                             if curr_time - state["shop_poll_start"] > 1.5:
                                 s_print(key, "⚠️ [장사 봇] 상점 UI 1.5초 감시 초과 (타임아웃). F5 다시 시도합니다.")
                                 state["shop_fsm"] = "OPEN_SHOP" 
-                                state["shop_retry_timer"] = curr_time + 0.75 
+                                state["shop_retry_timer"] = curr_time + g_val(0.25, 0.40)
                                 state["shop_poll_start"] = 0 # 다음을 위해 초기화
                             
-                # 💡 [상태 3-3: 인벤에서 샵으로 드래그 앤 드롭]
+                # 💡 [상태 3-3: 인벤에서 샵으로 드래그 앤 드롭 (인벤 휠 고속 유지 + 인지 가우스 완화)]
                 elif fsm == "DRAG_ITEM":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         item_name = settings.get("shop_item", "yongi").lower()
                         h, w = img_bgr.shape[:2]
                         inven_roi = img_bgr[:, w//2:]
@@ -10342,39 +10396,57 @@ def auto_shop_worker_thread():
                         pos_half = find_ww_img(inven_roi, item_name, 0.89, log_key=key) 
                         
                         if pos_half:
-                            # 🚀 [버그 수술 1] 인벤토리 스크롤 중에도 잔여 휠 명령 완벽 폭파!
+                            # 🚀 [관성 차단 1] 인벤토리 스크롤 중 잔여 휠 명령 완벽 폭파!
                             with q.mutex: q.queue.clear()
                             
-                            s_print(key, f"⏳ [장사 봇] 인벤토리에서 [{item_name}] 포착! 잔여 휠 삭제 및 스크롤 관성 정지 0.8초 대기...")
+                            scrolled = state.get("shop_scroll_count", 0) > 0
+                            wait_t = g_val(0.25, 0.35) if scrolled else g_val(0.15, 0.25)
+                            s_print(key, f"⏳ [장사 봇] 인벤토리에서 [{item_name}] 포착! 관성 정지 검증 대기 ({wait_t:.2f}초)...")
+                            state["shop_drag_was_scrolled"] = scrolled
+                            state["shop_drag_inertia_back_tried"] = False
+                            state["shop_stable_prev_pos"] = pos_half
+                            state["shop_stable_hits"] = 0 if scrolled else 1
+                            state["shop_stable_start"] = curr_time
                             state["shop_fsm"] = "DRAG_ITEM_STABLE"
-                            state["shop_retry_timer"] = curr_time + 0.8 # 🚨 관성 대기 유지
+                            state["shop_retry_timer"] = curr_time + wait_t
                         else:
                             scroll_cnt = state.get("shop_scroll_count", 0)
                             if scroll_cnt < 20:
-                                s_print(key, f"🔽 [장사 봇] 인벤토리에 [{item_name}] 없음. 제자리에서 휠을 내립니다. (현재 {scroll_cnt+1}/20회)")
+                                s_print(key, f"🔽 [장사 봇] 인벤토리에 [{item_name}] 없음. aa 고속 2연타 휠(-3,-2) ({scroll_cnt+1}/20회)")
                                 
-                                q.put({"action": "MOUSE_WHEEL", "amount": -1}) 
-                                q.put({"action": "WAIT", "delay_min": 0.15, "delay_max": 0.22}) # 🚀 속도 UP
+                                q.put({"action": "MOUSE_WHEEL", "amount": -3})
+                                q.put({"action": "MOUSE_WHEEL", "amount": -2})
+                                q.put({"action": "WAIT", "delay_min": 0.10, "delay_max": 0.14})
                                 
                                 state["shop_scroll_count"] = scroll_cnt + 1
-                                state["shop_retry_timer"] = curr_time + 0.3 # 🚀 속도 UP
+                                state["shop_retry_timer"] = curr_time + g_val(0.03, 0.05)
                             else:
                                 s_print(key, f"💀 [장사봇 비상] 20회 스크롤 완료! 인벤토리에 팔려는 [{item_name}] 이/가 전혀 없습니다! 매크로 강제 정지.")
                                 state["shop_fsm"] = "IDLE"
                                 state["shop_scroll_count"] = 0
                                 _GUI_TASK_QUEUE.put((lambda k=key: toggle_shop_bot(k) if ai_states[k].get("is_shop_active") else None, ()))
 
-                # 💡 [상태 3-3-2: 스크롤 관성 정지 후 팩트 좌표 드래그]
+                # 💡 [상태 3-3-2: 연속 2회 좌표 고정 확인(관성 0% 검증) 후 자연 리듬 드래그]
                 elif fsm == "DRAG_ITEM_STABLE":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         item_name = settings.get("shop_item", "yongi").lower()
                         h, w = img_bgr.shape[:2]
                         inven_roi = img_bgr[:, w//2:]
                         
-                        # 🎯 0.8초 대기 후 완전히 멈춘 프레임에서 재스캔!
                         pos_half = find_ww_img(inven_roi, item_name, 0.89, log_key=key) 
                         
                         if pos_half:
+                            prev_pos = state.get("shop_stable_prev_pos")
+                            if prev_pos and abs(pos_half[0] - prev_pos[0]) <= 2 and abs(pos_half[1] - prev_pos[1]) <= 2:
+                                state["shop_stable_hits"] = state.get("shop_stable_hits", 0) + 1
+                            else:
+                                state["shop_stable_prev_pos"] = pos_half
+                                state["shop_stable_hits"] = 0
+
+                            if state.get("shop_stable_hits", 0) < 2 and (curr_time - state.get("shop_stable_start", curr_time) < 1.0):
+                                state["shop_retry_timer"] = curr_time + g_val(0.06, 0.10)
+                                continue
+
                             state["shop_scroll_count"] = 0 
                             cx, cy = get_real_cursor(key, img_bgr, state)
                             
@@ -10382,11 +10454,10 @@ def auto_shop_worker_thread():
                             # 🚀 [버그 수술 3] 인벤토리 드래그 시에도 Y좌표 7픽셀 강제 상향 보정!
                             ty = pos_half[1] - 7 + int(random.gauss(0, 2))
                             
-                            s_print(key, f"🫴 [장사 봇] 스크롤 안정화 완료! 상단 안전 좌표(Y:{ty})에서 상점으로 정밀 드래그 슛!")
+                            s_print(key, f"🫴 [장사 봇] 좌표 완전 정지 확인! 상단 안전 좌표(Y:{ty})에서 상점으로 정밀 드래그 슛!")
                             
                             q.put({"action": "SHOP_HOVER", "dx": tx - cx, "dy": ty - cy})
-                            
-                            q.put({"action": "WAIT", "delay_min": 0.3, "delay_max": 0.45}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.15, "delay_max": 0.26})
                             
                             shop_cx, shop_cy = state["shop_ui_pos"]
                             
@@ -10399,33 +10470,44 @@ def auto_shop_worker_thread():
                             target_y = max(base_target_y - 25, min(base_target_y + 25, target_y))
                             
                             q.put({"action": "UI_DRAG", "dx": target_x - tx, "dy": target_y - ty})
-                            q.put({"action": "WAIT", "delay_min": 0.75, "delay_max": 1.1}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.38, "delay_max": 0.56})
                             state["cursor_pos"] = [target_x, target_y]
                             
                             state["shop_fsm"] = "ENTER_PRICE"
-                            state["shop_retry_timer"] = curr_time + 1.5 # 🚀 속도 UP
+                            state["shop_retry_timer"] = curr_time + g_val(0.22, 0.36)
                         else:
-                            s_print(key, f"⚠️ [장사 봇] 스크롤 관성 여파로 물건이 빗나갔습니다. 다시 탐색합니다.")
-                            state["shop_fsm"] = "DRAG_ITEM"
-                            state["shop_retry_timer"] = curr_time + 0.1
+                            if state.get("shop_drag_was_scrolled", False) and not state.get("shop_drag_inertia_back_tried", False):
+                                state["shop_drag_inertia_back_tried"] = True
+                                state["shop_stable_prev_pos"] = None
+                                state["shop_stable_hits"] = 0
+                                state["shop_stable_start"] = curr_time
+                                s_print(key, f"⚠️ [장사 봇] 인벤 관성으로 [{item_name}] 이탈! 휠 위로(+3) 되돌려 재포착합니다.")
+                                q.put({"action": "MOUSE_WHEEL", "amount": 3})
+                                q.put({"action": "WAIT", "delay_min": 0.25, "delay_max": 0.32})
+                                state["shop_retry_timer"] = curr_time + g_val(0.03, 0.05)
+                            else:
+                                state["shop_drag_inertia_back_tried"] = False
+                                s_print(key, f"⚠️ [장사 봇] 스크롤 관성 여파로 물건이 빗나갔습니다. 다시 탐색합니다.")
+                                state["shop_fsm"] = "DRAG_ITEM"
+                                state["shop_retry_timer"] = curr_time + g_val(0.08, 0.14)
                             
                 # 💡 [상태 3-4: 가격/수량 입력]
                 elif fsm == "ENTER_PRICE":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         price = str(settings.get("shop_price", "700"))
                         s_print(key, f"💰 [장사 봇] 판매가 [{price}]원 및 전체 수량 타이핑 중.")
                         q.put({"action": "TYPE_STRING", "text": price + "\n"})
-                        q.put({"action": "WAIT", "delay_min": 0.6, "delay_max": 0.9}) # 🚀 속도 UP
+                        q.put({"action": "WAIT", "delay_min": 0.38, "delay_max": 0.56})
                         
                         q.put({"action": "TYPE_STRING", "text": "\n"})
-                        q.put({"action": "WAIT", "delay_min": 0.9, "delay_max": 1.35}) # 🚀 속도 UP
+                        q.put({"action": "WAIT", "delay_min": 0.45, "delay_max": 0.68})
                         
                         state["shop_fsm"] = "WRITE_INFO"
-                        state["shop_retry_timer"] = curr_time + 1.5 # 🚀 속도 UP
+                        state["shop_retry_timer"] = curr_time + g_val(0.22, 0.36)
                         
                 # 💡 [상태 4: 간판 영타 작성 및 O.K.]
                 elif fsm == "WRITE_INFO":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         if "shop_ui_pos" in state:
                             cx, cy = state.get("cursor_pos", [400, 300])
                             
@@ -10440,23 +10522,22 @@ def auto_shop_worker_thread():
                             s_print(key, f"✍️ [장사 봇] 절대좌표 난수타격(X:{target_x}, Y:{target_y}) 간판 작성 중: '{info_text}'")
                             
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy})
-                            
-                            q.put({"action": "WAIT", "delay_min": 0.2, "delay_max": 0.35}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.13, "delay_max": 0.23})
                             q.put({"action": "SINGLE_ATTACK"})
-                            q.put({"action": "WAIT", "delay_min": 0.35, "delay_max": 0.55}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.24, "delay_max": 0.38})
                             state["cursor_pos"] = [target_x, target_y]
                             
                             q.put({"action": "TYPE_STRING", "text": info_text}) 
-                            q.put({"action": "WAIT", "delay_min": 0.75, "delay_max": 1.1}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.32, "delay_max": 0.48})
                             
                             state["shop_fsm"] = "FINAL_OK"
-                            state["shop_retry_timer"] = curr_time + 1.5 # 🚀 속도 UP
+                            state["shop_retry_timer"] = curr_time + g_val(0.22, 0.36)
                         else:
                             s_print(key, "⚠️ [장사 봇] 상점 앵커(shop.png) 좌표 상실! 처음부터 다시 시도합니다.")
                             state["shop_fsm"] = "IDLE"
                             
                 elif fsm == "FINAL_OK":
-                    if curr_time > state.get("shop_retry_timer", 0):
+                    if curr_time > state.get("shop_retry_timer", 0) and hw_idle:
                         if "shop_ui_pos" in state:
                             cx, cy = state.get("cursor_pos", [400, 300])
                             
@@ -10470,13 +10551,12 @@ def auto_shop_worker_thread():
                             s_print(key, f"🎉 [장사 봇] 상점 세팅 완료! O.K 난수타격(X:{target_x}, Y:{target_y}) 누르고 복귀합니다.")
                             
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy})
-                            
-                            q.put({"action": "WAIT", "delay_min": 0.2, "delay_max": 0.35}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.14, "delay_max": 0.24})
                             q.put({"action": "SINGLE_ATTACK"})
                             
                             # 🚀 [커서 치우기] 상점 O.K 클릭 후 커서를 위쪽 15도 각도 내 70~100픽셀 위로 이동
-                            up_rad = math.radians(random.uniform(255.0, 285.0)) 
-                            up_dist = random.uniform(70.0, 100.0)
+                            up_rad = math.radians(g_val(255.0, 285.0)) 
+                            up_dist = g_val(70.0, 100.0)
                             
                             end_x = int(target_x + math.cos(up_rad) * up_dist)
                             end_y = int(target_y + math.sin(up_rad) * up_dist)
@@ -10485,7 +10565,7 @@ def auto_shop_worker_thread():
                             end_x = max(20, min(w - 20, end_x))
                             end_y = max(5, min(int(h * 0.68), end_y))
                             
-                            q.put({"action": "WAIT", "delay_min": 0.3, "delay_max": 0.5}) # 🚀 속도 UP
+                            q.put({"action": "WAIT", "delay_min": 0.22, "delay_max": 0.36})
                             q.put({"action": "SHOP_HOVER", "dx": end_x - target_x, "dy": end_y - target_y})
                             s_print(key, f"↗️ [장사 봇] OK 클릭 후 커서를 위쪽으로 치웁니다. (이동 위치: X:{end_x}, Y:{end_y})")
                             
@@ -10498,7 +10578,7 @@ def auto_shop_worker_thread():
                             state["shop_fsm"] = "IDLE"
                             
         except Exception: pass
-        time.sleep(0.1)
+        time.sleep(0.03)
 
 # =====================================================================
 # 🔄 [무한 동력 엔진] 회수 봇 (Recall FSM) 일괄 보관 초고속 스레드
@@ -10552,10 +10632,10 @@ def auto_recall_worker_thread():
         except Exception: pass
         return None
 
-    # 🚀 [상점봇과 100% 동일] 매번 팩트 커서를 찾아 동기화합니다!
+    # 🚀 [상점봇과 100% 동일] 매번 팩트 커서를 찾아 동기화합니다! (UI 클릭용 check_circle=False 최적화)
     def get_real_cursor(key, img_bgr, state):
         old_cx, old_cy = state.get("cursor_pos", [400, 300])
-        real_pos = find_cursor_pos(img_bgr, last_pos=(old_cx, old_cy), check_circle=True, allow_full_scan=True)
+        real_pos = find_cursor_pos(img_bgr, last_pos=(old_cx, old_cy), check_circle=False, allow_full_scan=True)
         if real_pos:
             state["cursor_pos"] = [real_pos[0], real_pos[1]]
             return real_pos[0], real_pos[1]
@@ -10585,56 +10665,66 @@ def auto_recall_worker_thread():
                 
                 fsm = state["recall_fsm"]
                 q = pico_queues[key]
+                hw_idle = q.empty() and not state.get("hw_busy", False)
                 
                 if fsm == "IDLE":
-                    if curr_time - state.get("last_weight_check", 0) > 1.5:
+                    if curr_time - state.get("last_weight_check", 0) > 0.6:
                         state["last_weight_check"] = curr_time
                         weight_status = check_weight_status(img_bgr)
                         if weight_status > 0:
                             r_print(key, f"⚖️ [회수 봇] 무게 무거움 감지! 하킴 탐색 시작.")
                             state["recall_fsm"] = "FIND_HAKIM"
-                            state["recall_retry_timer"] = curr_time + 0.3
+                            state["leave_poll_start"] = 0.0
+                            state["recall_retry_timer"] = curr_time + g_val(0.03, 0.06)
                             
                 elif fsm == "FIND_HAKIM":
                     # 🚀 이전 명령이 끝나고 큐가 비었을 때만 진행
-                    if curr_time > state.get("recall_retry_timer", 0) and q.empty() and not state.get("hw_busy", False):
+                    if curr_time > state.get("recall_retry_timer", 0) and hw_idle:
                         pos = find_asset(img_bgr, "npc_hakim", 0.75)
                         if pos:
                             cx, cy = get_real_cursor(key, img_bgr, state)
-                            target_x = pos[0] + random.randint(-1, 1)
+                            target_x = pos[0] + int(round(g_val(-1, 1)))
                             # 🚀 [오더 적용] 하킴 타격점 +45px (하향 보정)
-                            target_y = pos[1] + 45 + random.randint(-1, 1) 
+                            target_y = pos[1] + 45 + int(round(g_val(-1, 1)))
                             
                             r_print(key, f"🎯 [회수 봇] 창고지기 발견! 대화 시도. (Y:+45 타격)")
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy}) 
-                            q.put({"action": "WAIT", "delay_min": 0.08, "delay_max": 0.12}) 
+                            q.put({"action": "WAIT", "delay_min": 0.05, "delay_max": 0.09}) 
                             q.put({"action": "SINGLE_ATTACK"})
-                            q.put({"action": "WAIT", "delay_min": 0.5, "delay_max": 0.7})
+                            q.put({"action": "WAIT", "delay_min": 0.14, "delay_max": 0.20})
                             
                             state["cursor_pos"] = [target_x, target_y] 
                             state["recall_fsm"] = "CLICK_LEAVE"
-                            state["recall_retry_timer"] = curr_time + 0.5 
+                            state["leave_poll_start"] = 0.0
+                            state["recall_retry_timer"] = curr_time + g_val(0.06, 0.10)
                         else:
-                            state["recall_retry_timer"] = curr_time + 0.3
+                            state["recall_retry_timer"] = curr_time + g_val(0.15, 0.25)
 
                 elif fsm == "CLICK_LEAVE":
-                    if curr_time > state.get("recall_retry_timer", 0) and q.empty() and not state.get("hw_busy", False):
+                    if curr_time > state.get("recall_retry_timer", 0) and hw_idle:
+                        if state.get("leave_poll_start", 0.0) == 0.0:
+                            state["leave_poll_start"] = curr_time
+
                         pos = find_asset(img_bgr, "leave", 0.75)
                         if pos:
+                            state["leave_poll_start"] = 0.0
                             cx, cy = get_real_cursor(key, img_bgr, state)
-                            target_x = pos[0] + random.randint(-1, 1)
+                            target_x = pos[0] + int(round(g_val(-1, 1)))
                             # 🚀 [오더 적용] 맡긴다 타격점 +3px 및 Y 지터(난수) 2 고정
-                            target_y = pos[1] + 3 + random.randint(-2, 2)
+                            target_y = pos[1] + 3 + int(round(g_val(-2, 2)))
 
                             r_print(key, f"📜 [회수 봇] '물건을 맡긴다' 클릭! (Y:+3 타격, 난수 2)")
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy}) 
-                            q.put({"action": "WAIT", "delay_min": 0.08, "delay_max": 0.12}) 
+                            q.put({"action": "WAIT", "delay_min": 0.05, "delay_max": 0.09}) 
                             q.put({"action": "SINGLE_ATTACK"})
-                            q.put({"action": "WAIT", "delay_min": 0.4, "delay_max": 0.5}) 
+                            q.put({"action": "WAIT", "delay_min": 0.14, "delay_max": 0.22}) 
                             
                             state["cursor_pos"] = [target_x, target_y]
                             state["recall_scroll_count"] = 0 
+                            state["scroll_stuck_count"] = 0
                             state["prev_left_roi"] = None 
+                            state["recall_wh_opened"] = False
+                            state["recall_wh_poll_start"] = 0.0
                             
                             # 🚀 [수정] qq/leave 폴더에 로드된 모든 아이템 이름을 타겟 리스트로 싹쓸이 장전!
                             raw_items = [t["name"].replace(".png", "").replace(".jpg", "") for t in LEAVE_TEMPLATES]
@@ -10643,29 +10733,74 @@ def auto_recall_worker_thread():
                             if not state["target_items"]:
                                 r_print(key, "⚠️ [회수 봇] 설정된 항목이 없습니다! 조기 종료.")
                                 state["recall_fsm"] = "EARLY_FINISH"
-                                state["recall_retry_timer"] = curr_time + 0.2
+                                state["recall_retry_timer"] = curr_time + g_val(0.06, 0.10)
                             else:
                                 r_print(key, f"📝 [회수 봇] 다중 동시 스캔 리스트 장전: {state['target_items']}")
                                 state["recall_fsm"] = "SEARCH_ITEM"
-                                state["recall_retry_timer"] = curr_time + 0.3 
+                                state["recall_retry_timer"] = curr_time + g_val(0.08, 0.12)
                         else:
-                            state["recall_fsm"] = "FIND_HAKIM"
-                            state["recall_retry_timer"] = curr_time + 0.3
+                            # 🚀 대화창이 뜨는 동안 최대 1.2초 실시간 폴링 (1프레임 지연으로 하킴 재클릭하는 낭비 방지)
+                            if curr_time - state["leave_poll_start"] < 1.2:
+                                state["recall_retry_timer"] = curr_time + g_val(0.04, 0.07)
+                            else:
+                                state["leave_poll_start"] = 0.0
+                                state["recall_fsm"] = "FIND_HAKIM"
+                                state["recall_retry_timer"] = curr_time + g_val(0.15, 0.22)
 
                 elif fsm == "SEARCH_ITEM":
                     # 🚨 [가장 중요한 핵심 수술] 하드웨어 큐가 완전히 비어있을 때만 진입! (비동기 엇박자 완벽 방어)
-                    if curr_time > state.get("recall_retry_timer", 0) and q.empty() and not state.get("hw_busy", False):
+                    if curr_time > state.get("recall_retry_timer", 0) and hw_idle:
                         target_items = state.get("target_items", [])
                         
                         if not target_items:
                             r_print(key, "✨ [회수 봇] 모든 지정 품목 수량 입력 완료! O.K 버튼 클릭으로 이동.")
                             state["recall_fsm"] = "CLICK_OK"
-                            state["recall_retry_timer"] = curr_time + 0.1
+                            state["recall_retry_timer"] = curr_time + g_val(0.03, 0.06)
                             continue
+
+                        # 🚀 창고 UI(ok.png)가 실제로 열릴 때까지 최대 1.2초 실시간 폴링 (열리는 즉시 스캔 시작)
+                        if not state.get("recall_wh_opened", False):
+                            if state.get("recall_wh_poll_start", 0.0) == 0.0:
+                                state["recall_wh_poll_start"] = curr_time
+                            if find_asset(img_bgr, "ok", 0.82):
+                                state["recall_wh_opened"] = True
+                            elif curr_time - state["recall_wh_poll_start"] < 1.2:
+                                state["recall_retry_timer"] = curr_time + g_val(0.04, 0.07)
+                                continue
+                            else:
+                                state["recall_wh_opened"] = True
 
                         h, w = img_bgr.shape[:2]
                         left_roi = img_bgr[:max(0, h - 150), :400]
+
+                        # 🎯 [우선 스캔] 바닥 판정보다 현재 화면 아이템 스캔을 먼저 수행 (마지막 줄 누락 및 불필요 연산 차단)
+                        found_item_name = None
+                        found_item_pos = None
+                        for item in target_items:
+                            pos = find_leave_img(left_roi, item, 0.80)
+                            if pos:
+                                found_item_name = item
+                                found_item_pos = pos
+                                break 
                         
+                        if found_item_name:
+                            with q.mutex: q.queue.clear()
+                            scrolled = state.get("recall_scroll_count", 0) > 0
+                            wait_t = g_val(0.28, 0.35) if scrolled else g_val(0.03, 0.05)
+                            r_print(key, f"📦 [회수 봇] 창고 리스트에서 [{found_item_name}] 발견! ({'관성 정지 검증 ' + f'{wait_t:.2f}초' if scrolled else '무스크롤 즉시 타격'})")
+                            state["current_item_name"] = found_item_name
+                            state["recall_was_scrolled"] = scrolled
+                            state["recall_inertia_back_tried"] = False
+                            state["recall_stable_prev_pos"] = found_item_pos
+                            state["recall_stable_hits"] = 0 if scrolled else 2
+                            state["recall_stable_start"] = curr_time
+                            state["recall_scroll_count"] = 0 
+                            state["scroll_stuck_count"] = 0
+                            state["prev_left_roi"] = None 
+                            state["recall_fsm"] = "CLICK_ITEM_STABLE"
+                            state["recall_retry_timer"] = curr_time + wait_t
+                            continue
+
                         # 🚀 [스마트 동결 감지] 커서 주변 30x30 구역만 핀셋 스캔!
                         cx, cy = state.get("cursor_pos", [400, 300])
                         sx1, sx2 = max(0, int(cx) - 15), min(w, int(cx) + 15)
@@ -10700,7 +10835,7 @@ def auto_recall_worker_thread():
                             # 초기 개수보다 현재 남은 타겟 개수가 적다면 = 최소 1개는 찾아서 지웠다는 뜻!
                             has_found_any = len(state.get("target_items", [])) < initial_count
                             
-                            if not has_found_any:
+                            if not has_found_any and state.get("recall_scroll_count", 0) < 30:
                                 r_print(key, f"🏃 [회수 봇] 바닥 감지되었으나 아직 1개도 못 찾았습니다! 30회까지 강제 스크롤 돌파.")
                                 is_stuck = False 
                                 state["scroll_stuck_count"] = 0 # 카운터 초기화
@@ -10708,43 +10843,27 @@ def auto_recall_worker_thread():
                                 r_print(key, f"🚫 [회수 봇] 5회 연속 스크롤 바닥 감지! 남은 스크롤 횟수 무시하고 O.K 클릭 진행.")
                                 state["target_items"] = []
                                 state["recall_fsm"] = "CLICK_OK"
-                                state["recall_retry_timer"] = curr_time + 0.1
+                                state["recall_retry_timer"] = curr_time + g_val(0.04, 0.07)
                                 continue
 
-                        found_item_name = None
-                        for item in target_items:
-                            pos = find_leave_img(left_roi, item, 0.80)
-                            if pos:
-                                found_item_name = item
-                                break 
-                        
-                        if found_item_name:
-                            with q.mutex: q.queue.clear()
-                            r_print(key, f"📦 [회수 봇] 창고 리스트에서 [{found_item_name}] 발견! 관성 정지 0.2초 대기...")
-                            state["current_item_name"] = found_item_name
-                            state["recall_scroll_count"] = 0 
-                            state["scroll_stuck_count"] = 0
-                            state["prev_left_roi"] = None 
-                            state["recall_fsm"] = "CLICK_ITEM_STABLE"
-                            state["recall_retry_timer"] = curr_time + 0.2 
+                        scroll_cnt = state.get("recall_scroll_count", 0)
+                        if scroll_cnt < 100:
+                            r_print(key, f"🔽 [회수 봇] 남은 항목 {target_items} 없음. aa 고속 2연타 휠(-3,-3) ({scroll_cnt+1}/100)")
+                            q.put({"action": "MOUSE_WHEEL", "amount": -3})
+                            q.put({"action": "MOUSE_WHEEL", "amount": -3})
+                            q.put({"action": "WAIT", "delay_min": 0.10, "delay_max": 0.14})
+                            
+                            state["recall_scroll_count"] = scroll_cnt + 1
+                            state["recall_retry_timer"] = curr_time + 0.03
                         else:
-                            scroll_cnt = state.get("recall_scroll_count", 0)
-                            if scroll_cnt < 100:
-                                r_print(key, f"🔽 [회수 봇] 남은 항목 {target_items} 없음. 제자리 고속 스크롤 ({scroll_cnt+1}/100)")
-                                q.put({"action": "MOUSE_WHEEL", "amount": -1}) 
-                                q.put({"action": "WAIT", "delay_min": 0.04, "delay_max": 0.07}) 
-                                
-                                state["recall_scroll_count"] = scroll_cnt + 1
-                                state["recall_retry_timer"] = curr_time + 0.1 
-                            else:
-                                r_print(key, f"⏭️ [회수 봇] 100회 제한 도달. O.K 클릭 진행.")
-                                state["target_items"] = []
-                                state["recall_fsm"] = "CLICK_OK"
-                                state["recall_retry_timer"] = curr_time + 0.1
+                            r_print(key, f"⏭️ [회수 봇] 100회 제한 도달. O.K 클릭 진행.")
+                            state["target_items"] = []
+                            state["recall_fsm"] = "CLICK_OK"
+                            state["recall_retry_timer"] = curr_time + g_val(0.04, 0.07)
 
-                # 🚨 [복구 완료] 삭제되었던 상태(fsm) 분기점 다시 이식
+                # 🚨 [복구 완료] 연속 좌표 정지 검증(관성 0% 방어) 후 타격
                 elif fsm == "CLICK_ITEM_STABLE":
-                    if curr_time > state.get("recall_retry_timer", 0) and q.empty() and not state.get("hw_busy", False):
+                    if curr_time > state.get("recall_retry_timer", 0) and hw_idle:
                         current_item = state.get("current_item_name")
                         h, w = img_bgr.shape[:2]
                         # 🚀 [회수봇 최적화] 팩트 좌표 타격 시에도 동일하게 하단 채팅창 및 우측 영역 연산 컷!
@@ -10753,16 +10872,27 @@ def auto_recall_worker_thread():
                         pos = find_leave_img(left_roi, current_item, 0.80) 
                         
                         if pos:
+                            prev_pos = state.get("recall_stable_prev_pos")
+                            if prev_pos and abs(pos[0] - prev_pos[0]) <= 2 and abs(pos[1] - prev_pos[1]) <= 2:
+                                state["recall_stable_hits"] = state.get("recall_stable_hits", 0) + 1
+                            else:
+                                state["recall_stable_prev_pos"] = pos
+                                state["recall_stable_hits"] = 0
+
+                            if state.get("recall_stable_hits", 0) < 2 and (curr_time - state.get("recall_stable_start", curr_time) < 0.9):
+                                state["recall_retry_timer"] = curr_time + g_val(0.04, 0.065)
+                                continue
+
                             state["recall_scroll_count"] = 0
                             cx, cy = get_real_cursor(key, img_bgr, state)
-                            target_x = pos[0] + random.randint(-1, 1)
-                            target_y = pos[1] - 7 + random.randint(-1, 1) 
+                            target_x = pos[0] + int(round(g_val(-1, 1)))
+                            target_y = pos[1] - 7 + int(round(g_val(-1, 1)))
                             
-                            r_print(key, f"🫴 [회수 봇] 스크롤 안정화 완료. [{current_item}] 빛의 속도로 타격.")
+                            r_print(key, f"🫴 [회수 봇] 좌표 정지 확인 완료. [{current_item}] 빛의 속도로 타격.")
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy}) 
-                            q.put({"action": "WAIT", "delay_min": 0.05, "delay_max": 0.08}) 
+                            q.put({"action": "WAIT", "delay_min": 0.04, "delay_max": 0.07}) 
                             q.put({"action": "SINGLE_ATTACK"})
-                            q.put({"action": "WAIT", "delay_min": 0.2, "delay_max": 0.3}) 
+                            q.put({"action": "WAIT", "delay_min": 0.14, "delay_max": 0.21}) 
                             
                             hits = random.randint(4, 5)
                             num_str = "".join([str(random.randint(2, 9)) for _ in range(hits)])
@@ -10777,36 +10907,47 @@ def auto_recall_worker_thread():
                             
                             state["prev_left_roi"] = None 
                             state["recall_fsm"] = "SEARCH_ITEM"
-                            state["recall_retry_timer"] = curr_time + 0.1 
+                            state["recall_retry_timer"] = curr_time + g_val(0.05, 0.08)
                         else:
-                            state["recall_fsm"] = "SEARCH_ITEM"
-                            state["recall_retry_timer"] = curr_time + 0.1
+                            if state.get("recall_was_scrolled", False) and not state.get("recall_inertia_back_tried", False):
+                                state["recall_inertia_back_tried"] = True
+                                state["recall_stable_prev_pos"] = None
+                                state["recall_stable_hits"] = 0
+                                state["recall_stable_start"] = curr_time
+                                r_print(key, f"⚠️ [회수 봇] 관성으로 [{current_item}] 이탈! 휠 위로(+3) 되돌려 재포착합니다.")
+                                q.put({"action": "MOUSE_WHEEL", "amount": 3})
+                                q.put({"action": "WAIT", "delay_min": 0.28, "delay_max": 0.35})
+                                state["recall_retry_timer"] = curr_time + 0.03
+                            else:
+                                state["recall_inertia_back_tried"] = False
+                                state["recall_fsm"] = "SEARCH_ITEM"
+                                state["recall_retry_timer"] = curr_time + g_val(0.04, 0.07)
 
                 elif fsm == "CLICK_OK":
                     # 🚨 [비동기 엇박자 완벽 방어] 하드웨어 큐가 완전히 비어서 타이핑(엔터)이 끝났을 때만 스캔!
-                    if curr_time > state.get("recall_retry_timer", 0) and q.empty() and not state.get("hw_busy", False):
+                    if curr_time > state.get("recall_retry_timer", 0) and hw_idle:
                         pos = find_asset(img_bgr, "ok", 0.82)
                         if pos:
                             cx, cy = get_real_cursor(key, img_bgr, state)
                             r_print(key, f"✅ [회수 봇] 다중 묶음 보관 최종 O.K 버튼 클릭.")
-                            target_x = pos[0] + random.randint(-1, 1)
-                            target_y = pos[1] + random.randint(-1, 1)
+                            target_x = pos[0] + int(round(g_val(-1, 1)))
+                            target_y = pos[1] + int(round(g_val(-1, 1)))
                             
                             q.put({"action": "SHOP_HOVER", "dx": target_x - cx, "dy": target_y - cy})
-                            q.put({"action": "WAIT", "delay_min": 0.05, "delay_max": 0.08}) 
+                            q.put({"action": "WAIT", "delay_min": 0.04, "delay_max": 0.07}) 
                             q.put({"action": "SINGLE_ATTACK"})
-                            q.put({"action": "WAIT", "delay_min": 0.3, "delay_max": 0.4}) 
+                            q.put({"action": "WAIT", "delay_min": 0.14, "delay_max": 0.22}) 
                             
                             state["cursor_pos"] = [target_x, target_y]
                             
                             state["recall_scroll_count"] = 0 
                             state["recall_fsm"] = "EARLY_FINISH"
-                            state["recall_retry_timer"] = curr_time + 0.3 
+                            state["recall_retry_timer"] = curr_time + g_val(0.08, 0.12)
                         else:
-                            state["recall_retry_timer"] = curr_time + 0.2 
+                            state["recall_retry_timer"] = curr_time + g_val(0.10, 0.16)
 
                 elif fsm == "EARLY_FINISH":
-                    if curr_time > state.get("recall_retry_timer", 0) and q.empty() and not state.get("hw_busy", False):
+                    if curr_time > state.get("recall_retry_timer", 0) and hw_idle:
                         r_print(key, "🚪 [회수 봇] 임무 완수! ESC 연타로 창 닫기.")
                         
                         state["prev_left_roi"] = None 
@@ -10814,13 +10955,13 @@ def auto_recall_worker_thread():
                         esc_cnt = random.randint(2, 3)
                         for _ in range(esc_cnt):
                             q.put({"action": "HOLD_KEY", "keycode": 177, "duration": g_val(0.03, 0.06)}) 
-                            q.put({"action": "WAIT", "delay_min": 0.05, "delay_max": 0.08})
-                        q.put({"action": "WAIT", "delay_min": 0.2, "delay_max": 0.3}) 
+                            q.put({"action": "WAIT", "delay_min": 0.04, "delay_max": 0.07})
+                        q.put({"action": "WAIT", "delay_min": 0.12, "delay_max": 0.18}) 
                         state["recall_fsm"] = "VERIFY_RECOVERY"
-                        state["recall_retry_timer"] = curr_time + 0.4 
+                        state["recall_retry_timer"] = curr_time + g_val(0.12, 0.18)
 
                 elif fsm == "VERIFY_RECOVERY":
-                    if curr_time > state.get("recall_retry_timer", 0) and q.empty() and not state.get("hw_busy", False):
+                    if curr_time > state.get("recall_retry_timer", 0) and hw_idle:
                         weight_status = check_weight_status(img_bgr)
                         if weight_status == 0: 
                             r_print(key, "✨ [회수 봇] 무게 회색(정상) 확인! 대기 모드 복귀.")
@@ -11395,15 +11536,28 @@ def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip="", c
     a_key = f"{pc_str}|{mini_str}|{code_str}"
 
     is_new = False
+    re_notify = False
+    disp_detail = str(detail)
     hb_dungeon = ""
     with alert_board_lock:
         hb_dungeon = str(mini_heartbeats.get(f"{pc_str}|{mini_str}", {}).get("dungeon", "")).strip()
         if a_key in active_alerts:
+            prev_seen = float(active_alerts[a_key].get("last_seen", 0.0))
+            new_cnt = active_alerts[a_key].get("count", 1) + 1
             active_alerts[a_key]["last_seen"] = now_t_ev
-            active_alerts[a_key]["detail"] = str(detail)
+            active_alerts[a_key]["count"] = new_cnt
             if char_name_str:
                 active_alerts[a_key]["char_name"] = char_name_str
-            active_alerts[a_key]["count"] = active_alerts[a_key].get("count", 1) + 1
+            if code_str in ("CHAR_DEATH", "ABS_RETURN", "ENTRY_FAIL"):
+                disp_detail = f"{detail} (누적 {new_cnt}회)"
+                active_alerts[a_key]["title"] = str(title)
+                active_alerts[a_key]["detail"] = disp_detail
+                active_alerts[a_key]["first_time"] = now_t_ev
+                active_alerts[a_key]["time_str"] = time.strftime("%H:%M:%S")
+                if now_t_ev - prev_seen >= 10.0:
+                    re_notify = True
+            else:
+                active_alerts[a_key]["detail"] = disp_detail
         else:
             is_new = True
             active_alerts[a_key] = {
@@ -11412,7 +11566,7 @@ def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip="", c
                 "char_name": char_name_str,
                 "code": code_str,
                 "title": str(title),
-                "detail": str(detail),
+                "detail": disp_detail,
                 "ip": client_ip,
                 "first_time": now_t_ev,
                 "last_seen": now_t_ev,
@@ -11420,10 +11574,10 @@ def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip="", c
                 "count": 1
             }
 
-    if is_new:
+    if is_new or re_notify:
         pc_lbl_ev = _format_alert_pc_label(pc_str, mini_str)
         lbl_with_name = f"{pc_lbl_ev} {char_name_str}" if char_name_str else pc_lbl_ev
-        print(f"🚨 [관제 알림 접수] {lbl_with_name} | {title} ({detail})")
+        print(f"🚨 [관제 알림 접수] {lbl_with_name} | {title} ({disp_detail})")
         if alert_sound_var.get() and (now_t_ev - _alert_last_tts_time >= 2.5):
             _alert_last_tts_time = now_t_ev
             if code_str == "NO_HASTE":
@@ -11456,7 +11610,7 @@ def _register_alert_event(pc_num, mini_key, code, title, detail, client_ip="", c
             threading.Thread(target=play_tts_alert, args=(tts_txt,), daemon=True).start()
         _GUI_TASK_QUEUE.put((_refresh_alert_board_ui, (True,)))
     else:
-        _GUI_TASK_QUEUE.put((_update_existing_alert_detail_ui, (a_key, str(detail))))
+        _GUI_TASK_QUEUE.put((_update_existing_alert_detail_ui, (a_key, disp_detail)))
 
 def _recv_exact_bytes(sock_obj, n_bytes, pre_buf):
     while len(pre_buf) < n_bytes:
