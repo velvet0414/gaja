@@ -14960,6 +14960,12 @@ def ai_commander_worker(target_pc):
                                     force=True
                                 )
                                 dprint(key, f"🚨 [축순 사냥터 진입실패(사망)] {fail_dng} 진입 중 사망! 커맨드컴 보고 완료 ➔ 정비 후 출발 전 60초 대기를 예약합니다.")
+                            else:
+                                report_alert_to_cc(
+                                    key, "CHAR_DEATH", "캐릭터 사망",
+                                    f"[{active_dungeon}] 사냥 중 사망 감지 (직전상태:{fsm_death_chk} / HP:{hp:.1f}% MP:{mp:.1f}%)",
+                                    force=True
+                                )
 
                             pc_num_str = current_pc_num if current_pc_num else "1"
                             threading.Thread(target=play_tts_alert, args=(f"{pc_num_str}번 die",), daemon=True).start()
@@ -15226,6 +15232,13 @@ def ai_commander_worker(target_pc):
                                 force=True
                             )
                             dprint(key, f"🚨 [축순 사냥터 진입실패(절대귀환)] {fail_dng} 진입 중 HP {hp:.1f}%! 커맨드컴 보고 완료 ➔ 정비 후 출발 전 60초 대기를 예약합니다.")
+                        elif curr_time > state.get("abs_return_alert_cd", 0.0):
+                            state["abs_return_alert_cd"] = curr_time + 15.0
+                            report_alert_to_cc(
+                                key, "ABS_RETURN", "절대 귀환",
+                                f"[{active_dungeon}] HP {hp:.1f}% ≤ 기준 {abs_return_pct:.0f}% 절대귀환 발동 (직전상태:{fsm_for_abs} / MP:{mp:.1f}%)",
+                                force=True
+                            )
 
                         if fsm_for_abs.startswith("BUFFING"):
                             b_info_abs = state.get("current_buff")
