@@ -5024,6 +5024,7 @@ _pj_path = "qq/pratyjangx.png" if os.path.exists("qq/pratyjangx.png") else ("pra
 img_pratyjang_x, img_pratyjang_x_mask = _load_img_and_mask(_pj_path)
 img_nopotion, img_nopotion_mask = _load_img_and_mask("qq/nopotion.png")
 img_nopotion2, img_nopotion2_mask = _load_img_and_mask("qq/nopotion2.png")
+img_nopotion3, img_nopotion3_mask = _load_img_and_mask("qq/nopotion3.png")
 
 F8_NUM_X1, F8_NUM_X2 = 755, 794
 F8_NUM_Y1, F8_NUM_Y2 = 504, 523
@@ -5031,7 +5032,7 @@ F8_ICON_X1, F8_ICON_X2 = 755, 792
 F8_ICON_Y1, F8_ICON_Y2 = 487, 522
 
 def check_nopotion_detected(img_bgr, th=0.80):
-    """F5 슬롯 영역에서 qq/nopotion.png 또는 qq/nopotion2.png 중 하나라도 감지되면 True 반환 (실행 중 파일 추가 자동 반영)"""
+    """F5 슬롯 영역에서 qq/nopotion.png, qq/nopotion2.png, qq/nopotion3.png 중 하나라도 감지되면 True 반환 (실행 중 파일 추가 자동 반영)"""
     if img_bgr is None:
         return False
     try:
@@ -5049,7 +5050,7 @@ def check_nopotion_detected(img_bgr, th=0.80):
             return False
 
         chk_roi = img_bgr[roi_y1:roi_y2, roi_x1:roi_x2]
-        for np_path in ("qq/nopotion.png", "qq/nopotion2.png"):
+        for np_path in ("qq/nopotion.png", "qq/nopotion2.png", "qq/nopotion3.png"):
             tmpl_data = _load_cached_ui_tmpl([np_path])
             if tmpl_data is None:
                 continue
@@ -5057,7 +5058,8 @@ def check_nopotion_detected(img_bgr, th=0.80):
             mask = tmpl_data["mask"]
             if chk_roi.shape[0] < tmpl.shape[0] or chk_roi.shape[1] < tmpl.shape[1]:
                 continue
-            if mask is not None:
+            use_mask = (mask is not None and int(np.min(mask)) < 255)
+            if use_mask:
                 res = cv2.matchTemplate(chk_roi, tmpl, cv2.TM_CCORR_NORMED, mask=cv2.merge([mask] * 3))
             else:
                 res = cv2.matchTemplate(chk_roi, tmpl, cv2.TM_CCOEFF_NORMED)
@@ -6953,6 +6955,9 @@ def pico_worker_thread(key):
 
             elif action == "POTION":
                 k_tap(KEY_POTION)
+                if key in ai_states:
+                    ai_states[key]["potion_hw_sent_count"] = ai_states[key].get("potion_hw_sent_count", 0) + 1
+                    ai_states[key]["last_potion_hw_sent_time"] = time.time()
 
             elif action == "SHIFT_CLICK_BRAKE":
                 if active_manual_target == key or ai_states[key].get("is_paused") or ai_states[key].get("abort_macro", False):
@@ -13972,6 +13977,12 @@ def ai_commander_worker(target_pc):
                 state["alert_weapon_normal_streak"] = 0
                 state["alert_weapon_last_broken_t"] = 0.0
                 state["tele_skip_danger_cd"] = False
+                state["potion_fail_nopotion"] = False
+                state["potion_no_inc_cnt"] = 0
+                state["potion_verify_pending"] = False
+                state["prev_img_nopotion"] = False
+                state["cached_nopotion"] = False
+                state["next_nopotion_check"] = 0.0
 
                 current_fsm_safe = str(state.get("target_fsm", ""))
 
@@ -14163,6 +14174,43 @@ def ai_commander_worker(target_pc):
 
             hp = sorted(state["hp_buffer"])[2]
             mp = sorted(state["mp_buffer"])[2]
+
+            # 💊 [F5 물약 HP 미증가 1+5회 검증 엔진]
+            if state.get("potion_verify_pending", False):
+                if not state.get("is_hunt_active", False) or state.get("is_paused", False) or is_in_town_or_death:
+                    state["potion_verify_pending"] = False
+                elif is_dragon_1st_ok and hp > 0.0:
+                    if hp >= 98.0:
+                        state["potion_verify_pending"] = False
+                        state["potion_no_inc_cnt"] = 0
+                    else:
+                        if hp < state.get("potion_verify_min_hp", hp):
+                            state["potion_verify_min_hp"] = hp
+
+                        if hp >= state.get("potion_verify_min_hp", hp) + 1.2:
+                            if curr_time - state.get("last_heal_time", 0.0) <= 0.85:
+                                state["potion_verify_pending"] = False
+                            else:
+                                state["potion_verify_pending"] = False
+                                state["potion_no_inc_cnt"] = 0
+                        else:
+                            hw_sent_now = state.get("potion_hw_sent_count", 0)
+                            if hw_sent_now > state.get("potion_verify_hw_seq", 0):
+                                if curr_time - state.get("last_potion_hw_sent_time", curr_time) >= 0.35:
+                                    state["potion_verify_pending"] = False
+                                    fail_cnt = state.get("potion_no_inc_cnt", 0) + 1
+                                    state["potion_no_inc_cnt"] = fail_cnt
+                                    if fail_cnt == 1:
+                                        dprint(key, f"⚠️ [물약 반응 없음 (1차)] F5 입력 후 HP 미증가(HP:{hp:.1f}%)! 5회 더 시전하여 물약 오링 여부를 확인합니다.")
+                                    elif fail_cnt < 6:
+                                        dprint(key, f"⚠️ [물약 오링 추가 확인 ({fail_cnt - 1}/5회 미반응)] HP 미증가(HP:{hp:.1f}%)")
+                                    else:
+                                        state["potion_fail_nopotion"] = True
+                                        state["cached_nopotion"] = True
+                                        state["potion_no_inc_cnt"] = 0
+                                        dprint(key, f"🚨 [물약 오링 확정 (F5 1+5회 미반응)] F5 6회 연속 시전에도 HP 증가 없음(HP:{hp:.1f}%)! 노포션 모드로 전환합니다! ([힐 MP 5% 시전 + 절대귀환 HP까지 바디 허용])")
+                            elif curr_time - state.get("potion_verify_queue_t", curr_time) > 1.5:
+                                state["potion_verify_pending"] = False
 
             # 🐉 사냥 중 1단 용머리 5초 연속 미감지 워치독 및 CHAT_RECOVER(chatup.png 클릭) 실행
             if state.get("is_hunt_active", False) and not state.get("is_paused", False) and not is_manual_mode:
@@ -21490,6 +21538,12 @@ def ai_commander_worker(target_pc):
                             state["town_wh_visited_for_weight"] = False
                             state["town_mp_rest_done"] = False
                             state["manual_force_6"] = False
+                            state["potion_fail_nopotion"] = False
+                            state["potion_no_inc_cnt"] = 0
+                            state["potion_verify_pending"] = False
+                            state["prev_img_nopotion"] = False
+                            state["cached_nopotion"] = False
+                            state["next_nopotion_check"] = 0.0
 
                             if mp < 12.0:
                                 dprint(key, f"💤 [사냥터 출발 전 엠탐] MP가 12% 미만({mp:.1f}%)입니다. 제자리에서 60%까지 엠탐을 실시합니다.")
@@ -23026,12 +23080,16 @@ def ai_commander_worker(target_pc):
                             state["body_held"] = False
 
                         # 1) 물약 보유 시 F5 병행 복용 (HP 회복으로 교착 탈출 지원)
-                        if (not state.get("cached_nopotion", False)) and settings.get("potion_use", False) and hp <= settings.get("potion_percent", 60.0) and curr_time > state.get("potion_cd", 0):
+                        if (not state.get("cached_nopotion", False)) and (not state.get("potion_verify_pending", False)) and settings.get("potion_use", False) and ((hp <= settings.get("potion_percent", 60.0)) or (state.get("potion_no_inc_cnt", 0) > 0 and hp < 98.0)) and curr_time > state.get("potion_cd", 0):
                             with pico_queues[key].mutex:
                                 has_pot_q = any(item.get("action") == "POTION" for item in pico_queues[key].queue)
                             if not has_pot_q:
                                 pico_queues[key].put({"action": "POTION"})
                                 state["potion_cd"] = curr_time + g_time(0.27, 0.33, key)
+                                state["potion_verify_pending"] = True
+                                state["potion_verify_hw_seq"] = state.get("potion_hw_sent_count", 0)
+                                state["potion_verify_queue_t"] = curr_time
+                                state["potion_verify_min_hp"] = hp
 
                         # 2) 바디(F7) 시전 (큐 중복 방지 + 절대귀환 최소선 확인)
                         try: abs_hp_dng = float(settings.get("abs_return_pct", 15.0))
@@ -24584,16 +24642,26 @@ def ai_commander_worker(target_pc):
 
                         if curr_time > state.get("next_nopotion_check", 0):
                             state["next_nopotion_check"] = curr_time + 1.0
-                            is_potion_empty = check_nopotion_detected(img_bgr, th=0.80)
+                            img_nopot_now = check_nopotion_detected(img_bgr, th=0.80)
+                            prev_img_nopot = state.get("prev_img_nopotion", False)
+                            state["prev_img_nopotion"] = img_nopot_now
+
+                            if prev_img_nopot and not img_nopot_now:
+                                state["potion_fail_nopotion"] = False
+                                state["potion_no_inc_cnt"] = 0
+                                state["potion_verify_pending"] = False
+
+                            is_potion_empty = bool(img_nopot_now or state.get("potion_fail_nopotion", False))
 
                             was_nopot = state.get("cached_nopotion", False)
                             state["cached_nopotion"] = is_potion_empty
                             if is_potion_empty and not was_nopot:
-                                dprint(key, "🚨 [노포션 상태 진입] 물약(nopotion/nopotion2) 고갈 감지! 빈 F5 연타를 차단하고 [힐 MP 5% 시전 + 절대귀환 HP까지 바디 허용] 모드로 전환합니다!")
+                                dprint(key, "🚨 [노포션 상태 진입] 물약(nopotion/nopotion2/nopotion3) 고갈 감지! 빈 F5 연타를 차단하고 [힐 MP 5% 시전 + 절대귀환 HP까지 바디 허용] 모드로 전환합니다!")
                             elif not is_potion_empty and was_nopot:
                                 dprint(key, "✅ [노포션 해제] 물약 슬롯 정상 복구 확인! 기존 GUI 설정 기준으로 복귀합니다.")
                         else:
-                            is_potion_empty = state.get("cached_nopotion", False)
+                            is_potion_empty = bool(state.get("cached_nopotion", False) or state.get("potion_fail_nopotion", False))
+                            state["cached_nopotion"] = is_potion_empty
 
                         # 노포션 상태일 때는 힐 시전 MP 기준을 5%까지 완화
                         heal_mp_limit = 5.0 if is_potion_empty else settings.get("heal_mp_percent", 30.0)
@@ -24601,9 +24669,16 @@ def ai_commander_worker(target_pc):
                         # 물약이 고갈되었으면 위즈 특권을 즉시 박탈!
                         state["wiz_heavy_active"] = is_wiz_heavy and not is_potion_empty
 
+                        is_pot_recheck = (
+                            (not is_potion_empty) and
+                            (settings.get("potion_use") or state["wiz_heavy_active"]) and
+                            state.get("potion_no_inc_cnt", 0) > 0 and
+                            hp < 98.0
+                        )
+
                         if state["wiz_heavy_active"]:
                             need_heal = False # 무거울 땐 마나 1이 아까우므로 힐(F6) 완벽 차단!
-                            need_pot = (hp <= 80.0) # 설정 무시하고 80% 이하일 땐 무조건 물약(F5) 복용!
+                            need_pot = (hp <= 80.0) or is_pot_recheck # 설정 무시하고 80% 이하일 땐 무조건 물약(F5) 복용!
                         else:
                             if is_wiz_heavy and is_potion_empty:
                                 if curr_time - state.get("nopotion_warn_log", 0) > 5.0:
@@ -24612,7 +24687,7 @@ def ai_commander_worker(target_pc):
 
                             need_heal = settings.get("heal_use") and hp <= settings.get("heal_percent", 70.0) and mp >= heal_mp_limit
                             # 노포션 상태(is_potion_empty)일 때는 빈 F5를 절대 누르지 않도록 차단!
-                            need_pot = (not is_potion_empty) and settings.get("potion_use") and hp <= settings.get("potion_percent", 60.0)
+                            need_pot = (not is_potion_empty) and settings.get("potion_use") and ((hp <= settings.get("potion_percent", 60.0)) or is_pot_recheck)
                         # 👆👆 ------------------------------------------------------------- 👆👆
 
                         if need_heal or need_pot:
@@ -24642,7 +24717,7 @@ def ai_commander_worker(target_pc):
                                     state["last_heal_time"] = curr_time
                                     state["cooldown"] = max(state.get("cooldown", 0), curr_time + 0.25)
                                     state["perc_routine"] = 0.0
-                                elif need_pot and curr_time > state.get("potion_cd", 0):
+                                elif need_pot and (not state.get("potion_verify_pending", False)) and curr_time > state.get("potion_cd", 0):
 
                                     released_key = False
                                     if state.get("sweep_active", False):
@@ -24663,6 +24738,10 @@ def ai_commander_worker(target_pc):
                                         continue
 
                                     pico_queues[key].put({"action": "POTION"}); state["potion_cd"] = curr_time + g_time(0.27, 0.33, key)
+                                    state["potion_verify_pending"] = True
+                                    state["potion_verify_hw_seq"] = state.get("potion_hw_sent_count", 0)
+                                    state["potion_verify_queue_t"] = curr_time
+                                    state["potion_verify_min_hp"] = hp
                                     state["cooldown"] = max(state.get("cooldown", 0), curr_time + 0.15)
                                     state["perc_routine"] = 0.0
                         else:
@@ -35760,6 +35839,12 @@ def toggle_individual_hunt(key):
 
         state["arrow_empty_start"] = 0.0
         state["mp_empty_start"] = 0.0
+        state["potion_fail_nopotion"] = False
+        state["potion_no_inc_cnt"] = 0
+        state["potion_verify_pending"] = False
+        state["prev_img_nopotion"] = False
+        state["cached_nopotion"] = False
+        state["next_nopotion_check"] = 0.0
         if state.get("last_haste_time", 0.0) == 0.0:
             state["last_haste_time"] = curr_t
             state["real_buff_time"] = curr_t
